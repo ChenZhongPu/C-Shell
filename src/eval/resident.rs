@@ -245,7 +245,19 @@ impl ReplProcess {
         let init_timeout = ctx.timeout.max(Duration::from_secs(15));
         let init = repl.exec(&init_cmd, init_timeout);
         if !matches!(init.end, End::Done) {
-            bail!("clang-repl failed while loading prelude: {:?}", init.end);
+            let err = String::from_utf8_lossy(&init.err);
+            let out = String::from_utf8_lossy(&init.out);
+            let detail = if !err.trim().is_empty() {
+                format!("\n{}", err.trim())
+            } else if !out.trim().is_empty() {
+                format!("\n{}", out.trim())
+            } else {
+                String::new()
+            };
+            bail!(
+                "clang-repl failed while loading prelude: {:?}{detail}",
+                init.end
+            );
         }
         let err = String::from_utf8_lossy(&init.err);
         if err.contains("error:") {

@@ -65,16 +65,21 @@ fn test_non_ftlc_compiler() -> std::path::PathBuf {
 
 #[cfg(any(unix, windows))]
 fn clang_repl_available() -> bool {
-    let required = std::env::var_os("C_SHELL_TEST_REQUIRE_CLANG_REPL")
-        .is_some_and(|v| v != "0" && !v.is_empty());
-    let found = which::which("clang-repl").is_ok();
-    if required {
-        assert!(
-            found,
-            "C_SHELL_TEST_REQUIRE_CLANG_REPL is set, but clang-repl is not on PATH"
-        );
+    match std::env::var("C_SHELL_TEST_REQUIRE_CLANG_REPL")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("0" | "false" | "none" | "skip") => false,
+        Some(v) if !v.is_empty() => {
+            assert!(
+                which::which("clang-repl").is_ok(),
+                "C_SHELL_TEST_REQUIRE_CLANG_REPL={v} is set, but clang-repl is not on PATH"
+            );
+            true
+        }
+        _ => which::which("clang-repl").is_ok(),
     }
-    found
 }
 
 impl Drop for ChildGuard {

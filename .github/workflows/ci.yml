@@ -31,41 +31,50 @@ jobs:
             name: linux-ftlc
             ftlc: true
             sanitizers: undefined
+            resident: "0"
           - os: ubuntu-latest
             name: linux-gcc
             cc: gcc
             sanitizers: all
+            resident: "0"
           - os: ubuntu-latest
             name: linux-clang
             cc: clang
             sanitizers: all
+            resident: "1"
           - os: macos-latest
             name: macos-clang
             cc: clang
             sanitizers: all
+            # Apple Command Line Tools does not ship clang-repl; resident
+            # coverage on Clang is enforced in linux-clang.
+            resident: "0"
           - os: windows-latest
             name: windows-gnu
             cc: gcc
             target: x86_64-pc-windows-gnu
             # Runtime-check execution tests skip without MinGW sanitizer runtimes.
             sanitizers: none
+            resident: "0"
     runs-on: ${{ matrix.os }}
     env:
       C_SHELL_TEST_REQUIRE_SANITIZERS: ${{ matrix.sanitizers }}
+      C_SHELL_TEST_REQUIRE_CLANG_REPL: ${{ matrix.resident }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install WinLibs GCC and Clang
+      - name: Install WinLibs GCC
         if: runner.os == 'Windows'
         uses: bwoodsend/setup-winlibs-action@v1
-        with:
-          # The GCC job also tests resident compiler switching.
-          with_clang: true
 
-      - name: Install Linux compilers and sanitizer runtimes
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y gcc clang clang-tools libclang-rt-dev
+      - name: Install Linux Clang, clang-repl, and sanitizer runtimes
+        if: runner.os == 'Linux' && matrix.cc == 'clang'
+        run: sudo apt-get update && sudo apt-get install -y clang clang-tools libclang-rt-dev
+
+      - name: Install Linux GCC
+        if: runner.os == 'Linux' && matrix.cc != 'clang'
+        run: sudo apt-get update && sudo apt-get install -y gcc
 
       - name: Install FTLC
         if: matrix.ftlc

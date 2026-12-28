@@ -75,14 +75,18 @@ const RUNTIME: &str = r##"
 static inline uint64_t cs_timeit_now_ns(void);
 
 #ifdef CS_ENABLE_TIME_ONCE
+/* Explicitly initialize every file-scope variable so C does not classify it as
+   a tentative definition: LLVM 18-21 clang-repl re-emits tentative definitions
+   in every subsequent partial translation unit, triggering duplicate symbol
+   errors in ORC JIT before LLVM 22's fix. */
 #ifdef CS_RESIDENT_PRELUDE
-uint64_t cs_time_once_start_ns;
-uint64_t cs_time_once_elapsed_ns;
-int cs_time_once_running;
+uint64_t cs_time_once_start_ns = 0;
+uint64_t cs_time_once_elapsed_ns = 0;
+int cs_time_once_running = 0;
 #else
-static uint64_t cs_time_once_start_ns;
-static uint64_t cs_time_once_elapsed_ns;
-static int cs_time_once_running;
+static uint64_t cs_time_once_start_ns = 0;
+static uint64_t cs_time_once_elapsed_ns = 0;
+static int cs_time_once_running = 0;
 #endif
 
 static inline void cs_time_once_begin(void)
@@ -1044,12 +1048,12 @@ pub(crate) fn resident_prelude(slot_cap: usize) -> String {
     let mut src = prelude_with_resident(true, true, true);
     src.push_str(&format!(
         r#"
-unsigned cs_aggregate_depth;
+unsigned cs_aggregate_depth = 0;
 void cs_aggregate_indent(void) {{
     unsigned i;
     for (i = 0; i < cs_aggregate_depth; ++i) fputs("    ", stdout);
 }}
-void *cs_slot[{slot_cap}];
+void *cs_slot[{slot_cap}] = {{0}};
 void cs_sync(int cs_id) {{
     fprintf(stdout, "\n" CS_M_SYNC "%d\n", cs_id);
     fflush(stdout);
@@ -1399,7 +1403,7 @@ fn build_aggregate_printers_inner(source: &str, generation: Option<usize>) -> St
 
     let mut out = String::from("\n/* c-shell aggregate printers */\n");
     if generation.is_none() {
-        out.push_str("static unsigned cs_aggregate_depth;\n");
+        out.push_str("static unsigned cs_aggregate_depth = 0;\n");
         out.push_str(
             "static void cs_aggregate_indent(void) { unsigned i; for (i = 0; i < cs_aggregate_depth; ++i) fputs(\"    \", stdout); }\n",
         );
@@ -2281,5 +2285,19 @@ mod tests {
         let query = future.rfind("\nx\n").expect("future query");
         let close = future.rfind("    }\n    return 0;").expect("scope close");
         assert!(declaration < query && query < close);
+    }
+
+    #[test]
+    fn resident_prelude_initializes_all_globals_to_avoid_tentative_definitions() {
+        let prelude = resident_prelude(64);
+        for expected in [
+            "uint64_t cs_time_once_start_ns = 0;",
+            "uint64_t cs_time_once_elapsed_ns = 0;",
+            "int cs_time_once_running = 0;",
+            "unsigned cs_aggregate_depth = 0;",
+            "void *cs_slot[64] = {0};",
+        ] {
+            assert!(prelude.contains(expected), "missing {expected}");
+        }
     }
 }
