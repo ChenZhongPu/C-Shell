@@ -34,6 +34,9 @@ pub const M_UNICODE: &str = "\x01\x02c-shell/unicode\x02\x01";
 /// Prefix for `slot:count` lines a resident step prints for variables whose
 /// outermost array dimension was inferred from an initializer (`int a[] = …`).
 pub const M_DIM: &str = "\x01\x02c-shell/dim\x02\x01";
+/// Sentinel emitted by `cs_sync` after each `clang-repl` step on both stdout
+/// and stderr so the parent always sees a deterministic step boundary.
+pub const M_SYNC: &str = "\x01\x02c-shell/sync\x02\x01";
 
 /// Headers every generated program includes before any user code, so beginners
 /// need no `#include` for the common library. `%header` shows this list.
@@ -72,9 +75,15 @@ const RUNTIME: &str = r##"
 static inline uint64_t cs_timeit_now_ns(void);
 
 #ifdef CS_ENABLE_TIME_ONCE
+#ifdef CS_RESIDENT_PRELUDE
+uint64_t cs_time_once_start_ns;
+uint64_t cs_time_once_elapsed_ns;
+int cs_time_once_running;
+#else
 static uint64_t cs_time_once_start_ns;
 static uint64_t cs_time_once_elapsed_ns;
 static int cs_time_once_running;
+#endif
 
 static inline void cs_time_once_begin(void)
 {
@@ -637,6 +646,7 @@ static inline void cs_p_unicode(const void *object, size_t actual_width,
     fputs(m, stderr); fflush(stderr); \
 } while (0)
 
+#ifndef CS_RESIDENT_PRELUDE
 /* scanf is routed through a line-request marker. The parent supplies recorded
    bytes while replaying and reads one fresh terminal line only for the newest
    input. vscanf keeps format conversion and destination writes in libc. */
@@ -696,6 +706,7 @@ static char *cs_taped_fgets(char *text, int size, FILE *stream)
 #define getc cs_taped_fgetc
 #define getchar cs_taped_getchar
 #define fgets cs_taped_fgets
+#endif
 
 static inline uint64_t cs_timeit_now_ns(void) {
 #if defined(_WIN32)
@@ -992,7 +1003,15 @@ impl Source {
 /// Headers, protocol marker definitions and the value-printing runtime that
 /// every generated translation unit starts with.
 pub(crate) fn prelude(bits: bool, timed: bool) -> String {
+    prelude_with_resident(bits, timed, false)
+}
+
+fn prelude_with_resident(bits: bool, timed: bool, resident: bool) -> String {
     let mut src = String::from(HEADERS);
+    if resident {
+        src.push_str("#include <signal.h>\n");
+        src.push_str("#define CS_RESIDENT_PRELUDE 1\n");
+    }
     // Ahead of the runtime, which expands them.
     src.push_str(&format!("#define CS_M_NEW \"{}\"\n", escape(M_NEW)));
     src.push_str(&format!("#define CS_M_VAL \"{}\"\n", escape(M_VAL)));
@@ -1006,6 +1025,7 @@ pub(crate) fn prelude(bits: bool, timed: bool) -> String {
     src.push_str(&format!("#define CS_M_UTF8 \"{}\"\n", escape(M_UTF8)));
     src.push_str(&format!("#define CS_M_UNICODE \"{}\"\n", escape(M_UNICODE)));
     src.push_str(&format!("#define CS_M_DIM \"{}\"\n", escape(M_DIM)));
+    src.push_str(&format!("#define CS_M_SYNC \"{}\"\n", escape(M_SYNC)));
     if bits {
         src.push_str("#define CS_ENABLE_BITS 1\n");
     }
@@ -1013,6 +1033,40 @@ pub(crate) fn prelude(bits: bool, timed: bool) -> String {
         src.push_str("#define CS_ENABLE_TIME_ONCE 1\n");
     }
     src.push_str(RUNTIME);
+    src
+}
+
+/// One-time prelude loaded when a `clang-repl` resident session starts.
+/// Uses external linkage for state shared across incremental modules, installs
+/// the `cs_sync` step-completion sentinel, and resets crash signal handlers to
+/// `SIG_DFL` so faults exit cleanly instead of running LLVM's symbolizer.
+pub(crate) fn resident_prelude(slot_cap: usize) -> String {
+    let mut src = prelude_with_resident(true, true, true);
+    src.push_str(&format!(
+        r#"
+unsigned cs_aggregate_depth;
+void cs_aggregate_indent(void) {{
+    unsigned i;
+    for (i = 0; i < cs_aggregate_depth; ++i) fputs("    ", stdout);
+}}
+void *cs_slot[{slot_cap}];
+void cs_sync(int cs_id) {{
+    fprintf(stdout, "\n" CS_M_SYNC "%d\n", cs_id);
+    fflush(stdout);
+    fprintf(stderr, "\n" CS_M_SYNC "%d\n", cs_id);
+    fflush(stderr);
+}}
+__attribute__((constructor)) static void cs_resident_init(void) {{
+    signal(SIGSEGV, SIG_DFL);
+    signal(SIGABRT, SIG_DFL);
+    signal(SIGFPE, SIG_DFL);
+    signal(SIGILL, SIG_DFL);
+#ifdef SIGBUS
+    signal(SIGBUS, SIG_DFL);
+#endif
+}}
+"#
+    ));
     src
 }
 
@@ -1284,23 +1338,48 @@ struct AggregatePrinter {
 /// are easy to misidentify (multi-declarators, function pointers, bit-fields
 /// and anonymous members) select an explicit raw-byte fallback instead.
 pub(crate) fn build_aggregate_printers(source: &str) -> String {
+    build_aggregate_printers_inner(source, None)
+}
+
+/// Incremental version for `clang-repl`: reuses the prelude's shared
+/// `cs_aggregate_depth`/`cs_aggregate_indent` and emits uniquely-named
+/// external-linkage printers for `generation`, refreshing `_Generic` macros.
+pub(crate) fn build_resident_aggregate_printers(source: &str, generation: usize) -> String {
+    build_aggregate_printers_inner(source, Some(generation))
+}
+
+fn build_aggregate_printers_inner(source: &str, generation: Option<usize>) -> String {
     let printers = collect_aggregate_printers(source);
     if printers.is_empty() {
         return String::new();
     }
 
+    let linkage = if generation.is_some() { "" } else { "static " };
+    let member_fn = |index: usize| match generation {
+        Some(gen_id) => format!("cs_m_ag_{gen_id}_{index}"),
+        None => format!("cs_m_ag_{index}"),
+    };
+    let print_fn = |index: usize| match generation {
+        Some(gen_id) => format!("cs_p_ag_{gen_id}_{index}"),
+        None => format!("cs_p_ag_{index}"),
+    };
+
     let mut out = String::from("\n/* c-shell aggregate printers */\n");
-    out.push_str("static unsigned cs_aggregate_depth;\n");
-    out.push_str(
-        "static void cs_aggregate_indent(void) { unsigned i; for (i = 0; i < cs_aggregate_depth; ++i) fputs(\"    \", stdout); }\n",
-    );
+    if generation.is_none() {
+        out.push_str("static unsigned cs_aggregate_depth;\n");
+        out.push_str(
+            "static void cs_aggregate_indent(void) { unsigned i; for (i = 0; i < cs_aggregate_depth; ++i) fputs(\"    \", stdout); }\n",
+        );
+    }
     for (index, printer) in printers.iter().enumerate() {
         out.push_str(&format!(
-            "static void cs_m_ag_{index}(const volatile {} *);\n",
+            "{linkage}void {}(const volatile {} *);\n",
+            member_fn(index),
             printer.ty
         ));
         out.push_str(&format!(
-            "static void cs_p_ag_{index}({}, size_t);\n",
+            "{linkage}void {}({}, size_t);\n",
+            print_fn(index),
             printer.ty
         ));
     }
@@ -1308,37 +1387,40 @@ pub(crate) fn build_aggregate_printers(source: &str) -> String {
     out.push_str("#undef CS_AGG_PRINT_ASSOCIATIONS\n");
     out.push_str("#define CS_AGG_PRINT_ASSOCIATIONS ");
     for (index, printer) in printers.iter().enumerate() {
-        out.push_str(&format!("{}: cs_p_ag_{index}, ", printer.ty));
+        out.push_str(&format!("{}: {}, ", printer.ty, print_fn(index)));
     }
     out.push('\n');
     out.push_str("#undef CS_AGG_MEMBER_ASSOCIATIONS\n");
     out.push_str("#define CS_AGG_MEMBER_ASSOCIATIONS ");
     for (index, printer) in printers.iter().enumerate() {
+        let mf = member_fn(index);
         out.push_str(&format!(
-            "{} *: cs_m_ag_{index}, const {} *: cs_m_ag_{index}, volatile {} *: cs_m_ag_{index}, const volatile {} *: cs_m_ag_{index}, ",
-            printer.ty, printer.ty, printer.ty, printer.ty
+            "{ty} *: {mf}, const {ty} *: {mf}, volatile {ty} *: {mf}, const volatile {ty} *: {mf}, ",
+            ty = printer.ty
         ));
     }
     out.push('\n');
 
     for (index, printer) in printers.iter().enumerate() {
+        let mf = member_fn(index);
+        let pf = print_fn(index);
         if printer.byte_fallback {
-            emit_byte_fallback(&mut out, index, printer);
+            emit_byte_fallback(&mut out, linkage, &mf, printer);
         } else {
-            emit_struct_formatter(&mut out, index, printer);
+            emit_struct_formatter(&mut out, linkage, &mf, printer);
         }
         out.push_str(&format!(
-            "static void cs_p_ag_{index}({ty} v, size_t n) {{ (void)n; CS_VAL(); cs_aggregate_depth = 0; cs_m_ag_{index}(&v); putchar('\\n'); }}\n",
+            "{linkage}void {pf}({ty} v, size_t n) {{ (void)n; CS_VAL(); cs_aggregate_depth = 0; {mf}(&v); putchar('\\n'); }}\n",
             ty = printer.ty
         ));
     }
     out
 }
 
-fn emit_byte_fallback(out: &mut String, index: usize, printer: &AggregatePrinter) {
+fn emit_byte_fallback(out: &mut String, linkage: &str, fn_name: &str, printer: &AggregatePrinter) {
     let label = escape(&printer.ty);
     out.push_str(&format!(
-        "static void cs_m_ag_{index}(const volatile {ty} *v) {{\n\
+        "{linkage}void {fn_name}(const volatile {ty} *v) {{\n\
          const volatile unsigned char *p = (const volatile unsigned char *)v;\n\
          size_t i; fputs(\"<{label} raw bytes:\", stdout);\n\
          for (i = 0; i < sizeof(*v); ++i) printf(\" %02x\", (unsigned)p[i]);\n\
@@ -1348,13 +1430,18 @@ fn emit_byte_fallback(out: &mut String, index: usize, printer: &AggregatePrinter
     ));
 }
 
-fn emit_struct_formatter(out: &mut String, index: usize, printer: &AggregatePrinter) {
+fn emit_struct_formatter(
+    out: &mut String,
+    linkage: &str,
+    fn_name: &str,
+    printer: &AggregatePrinter,
+) {
     let multiline = printer.members.len() > 4
         || printer.members.iter().any(|member| {
             member.visibly_nested || matches!(member.kind, AggregateMemberKind::Array { .. })
         });
     out.push_str(&format!(
-        "static void cs_m_ag_{index}(const volatile {} *v) {{\n",
+        "{linkage}void {fn_name}(const volatile {} *v) {{\n",
         printer.ty
     ));
     if multiline {

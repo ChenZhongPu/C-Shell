@@ -237,8 +237,11 @@ windows-buffer-overrun = stack buffer overrun detected
 compiler-cannot-build = {$path} (cannot build a working program)
 compiler-standard-unsupported = {$path} (does not support requested standard {$standard})
 compiler-printer-unsupported = {$path} (selected mode cannot compile the value printer)
-compiler-resident-ftlc-unsupported = {$path} (FTLC does not support shared libraries required by --resident; use replay mode without --resident, or clang/gcc)
-compiler-resident-unsupported = {$path} (cannot build shared libraries required by --resident)
+compiler-resident-requires-clang-repl = {$path} (--resident requires clang-repl; no fallback to other compilers)
+compiler-resident-not-found =
+    clang-repl is required for --resident mode (tried: {$tried}).
+    c-shell does not fall back to another compiler in --resident mode.
+    Install LLVM clang-repl, point --cc at a clang-repl binary, or run without --resident to use replay mode.
 compiler-not-found =
     no usable C compiler found (tried: {$tried}).
     c-shell requires a mode capable of its C11-style value printer.
@@ -248,13 +251,14 @@ compiler-windows-note =
 compiler-default-std = default std
 compiler-default-std-value = default std {$standard}
 compiler-auto-std = -std={$selected}, auto-raised: default {$default} lacks _Generic
-arg-resident = Keep session state in a resident runner instead of replaying it
+arg-resident = Keep persistent state in clang-repl instead of replaying it
 resident-unsupported = Resident mode cannot handle this input: {$reason}
 resident-platform = --resident is not supported on this platform yet
 resident-type-in-use = `{$name}` is still used by earlier definitions; run %reset before redefining it in resident mode
-resident-runner-error = Resident runner failed: {$error}
+resident-runner-error = clang-repl session failed: {$error}
 resident-slots-exhausted = Resident mode has no free variable slots left; run %reset
-resident-compiler-reset = Resident session cleared because the compiler changed
+resident-compiler-reset = Resident session cleared because clang-repl changed
+resident-std-reset = Resident session cleared because the language standard changed
 check-resident-unavailable = %check is unavailable in resident mode; restart without --resident to use runtime checks.
 timeit-state-warning-resident = "%timeit input" runs against the live session and may execute repeatedly; its C state changes are kept
 resident-side-effects = Resident mode only allows output; it refuses calls that read input or change files, processes or the environment: {$calls}. Run without --resident to use them.

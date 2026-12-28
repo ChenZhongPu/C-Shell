@@ -707,7 +707,12 @@ pub fn handle(
                 };
                 match detected {
                     Ok(new) if req.is_none() || new.std == want => {
+                        let std_changed = ev.tc.std != new.std;
                         ev.set_toolchain(new);
+                        if ev.is_resident() && std_changed && !ev.restart_resident_for_std() {
+                            session.reset();
+                            style.diagnostic(&ui.dim(&ui.text("resident-std-reset")));
+                        }
                         println!("{}", ev.tc.describe());
                     }
                     _ => {

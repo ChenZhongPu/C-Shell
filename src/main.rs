@@ -220,10 +220,6 @@ fn parse_args(language: Language) -> Args {
 }
 
 fn main() -> Result<std::process::ExitCode> {
-    #[cfg(any(unix, windows))]
-    if std::env::var_os("C_SHELL_RUNNER").is_some() {
-        return Ok(eval::resident::runner_main());
-    }
     let detected_language = i18n::detect();
     let language = i18n::requested_from_args(std::env::args_os()).unwrap_or(detected_language);
     i18n::set(language);

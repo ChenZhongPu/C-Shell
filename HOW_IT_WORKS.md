@@ -57,7 +57,7 @@ A bare expression at the prompt is usually a question (`x + 1`, `sizeof(int)`), 
 The compiler sees a generated file with a prelude and all earlier statements above your input, so its line numbers are meaningless at the prompt. Locations attributable to the newest input — including GCC/Clang ASCII (`|`) and FTLC Unicode (`│`) source-excerpt gutters — are rewritten to input-relative lines. Code generation records which other lines came from retained user inputs; source excerpts from `CS_PRINT`, `_Generic`, marker calls, internal `CS_*` macro expansion notes, FTLC summary footers (`1 error; ftlc --fix ...`) and wrapper code are removed while genuine earlier-input cross-references and user-defined macro notes remain. Parser fallout that names the marker macro's internal `do` token is removed; an incomplete expression reports `expected expression at end of input` instead of blaming the wrapper's closing `)`.
 
 ### 7. Compiler Capability Caching
-Successful startup probes are cached for seven days under the platform cache directory (`$XDG_CACHE_HOME/c-shell`, falling back to `~/.cache/c-shell`, on Unix; `%LOCALAPPDATA%\c-shell` on Windows). The cache key changes with the invoked compiler path, canonical target file metadata (so multicall symlinks such as `ccache` stay distinct), requested standard, resident shared-library mode, relevant toolchain environment (including `FTLC_REQUIRE_LEVEL`), or c-shell version. Expired or malformed entries simply cause fresh probes.
+Successful startup probes are cached for seven days under the platform cache directory (`$XDG_CACHE_HOME/c-shell`, falling back to `~/.cache/c-shell`, on Unix; `%LOCALAPPDATA%\c-shell` on Windows). The cache key changes with the invoked compiler path, canonical target file metadata (so multicall symlinks such as `ccache` stay distinct), requested standard, resident `clang-repl` mode, relevant toolchain environment (including `FTLC_REQUIRE_LEVEL`), or c-shell version. Expired or malformed entries simply cause fresh probes.
 
 ### 8. Batch Results and Repeated Measurements
 Ordinary inputs and `%time` share output rendering and session commits. In `-e` mode, values and program stdout go to stdout; diagnostics and timing information go to stderr. Failed magic commands contribute to the nonzero exit status in `-e` mode. Piped and redirected input keep the interactive REPL's tolerant exit status. Returning an exit code through `main` lets generated-source temporary directories clean up on success and failure.
@@ -108,7 +108,33 @@ the output capture limit for restoration after successful execution.
 Stack symbolization is disabled because the concise
 summary does not use stack traces or an external symbolizer.
 
-### 10. Reusing Analysis Without Reusing Execution
+### 10. Incremental Resident Backend (`--resident` / `clang-repl`)
+
+With `--resident`, `c-shell` switches from the replay compiler backend to a
+long-lived LLVM `clang-repl --Xcc=-xc` child process (requiring `clang-repl`
+explicitly, with no fallback to other compilers). Startup loads the standard
+headers, `_Generic` value/bit/Unicode/timing runtime, shared slot table
+(`void *cs_slot[65536]`), dual-stream `cs_sync(int)` sentinel, and `SIG_DFL`
+crash-handler reset once.
+
+Each input becomes a small temporary C file loaded via `#include`:
+- Declarations are analyzed with `tree-sitter-c` (`src/decl.rs`). Variables
+  live in persistent heap slots accessed through typed local pointers
+  (`(*cs_pK)`), allowing dynamic initializers, `const`, inferred array bounds,
+  stable addresses, and shadowing redeclarations. User-defined `#define` macros
+  are expanded in memory before AST variable binding so macros respect local
+  scopes and struct members without calling an external preprocessor.
+- Step bodies run inside `__attribute__((constructor))` wrapped by `M_NEW` and
+  `M_DONE`, followed by `cs_sync(id);`. Missing `M_NEW` before `M_SYNC` proves
+  a compile failure (rolling back any step macros and remapping diagnostics to
+  `<input>:line:col`); seeing `M_NEW` separates compiler warnings from runtime
+  stdout/stderr and expression values.
+- `%type`, `%bits`, `%utf*`, and `%time` run directly against live slots;
+  `%timeit` defines a JIT benchmark function once and invokes it repeatedly for
+  calibration and measurement. Crashes, timeouts, interrupts, or >8 MiB output
+  overflows restart `clang-repl` and replay the committed step journal.
+
+### 11. Reusing Analysis Without Reusing Execution
 
 An evaluator remembers up to 256 compiler-confirmed expression printing
 strategies for one session revision. Repeated pointer and array queries can
@@ -130,7 +156,7 @@ The editor keeps syntect state after each physical line. Multiline block
 comments therefore retain their context. Repainting or moving the cursor
 reuses unchanged lines; editing reparses from the first changed line onward.
 
-### 11. Interrupts and Platform Verification
+### 12. Interrupts and Platform Verification
 
 Ctrl-C cancels the current edit, compiler invocation, executing program, or
 pending program-input read. Child process groups (Unix) or Job Objects

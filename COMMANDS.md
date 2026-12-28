@@ -145,10 +145,11 @@ has a three-second deadline, and evaluation still compiles the unformatted
 generated source.
 
 In resident mode, these views reconstruct retained inputs rather than the
-loaded step libraries or a snapshot of live memory. Variable rebindings are
-shown as nested scopes. Redefined functions or types may still appear more
-than once, and changes made by `%timeit` are not represented. `--raw` shows
-the replay backend's generated program, not the resident step source.
+incremental `clang-repl` step files or a snapshot of live memory. Variable
+rebindings are shown as nested scopes. Redefined functions or types may still
+appear more than once, and changes made by `%timeit` are not represented.
+`--raw` shows the replay backend's generated program, not the resident step
+source.
 
 `%edit` copies the most recent C input into the terminal prompt; `%edit 12`
 retrieves `In[12]`. Numbered C inputs—including failed compilations and
@@ -385,11 +386,15 @@ file. The separate current-session input archive exists only for direct
 `%edit n` lookup and is cleared by `%reset`.
 
 The language standard defaults to **whatever your compiler defaults to**
-(`gnu23` for FTLC and GCC 16, `gnu17` for Clang 22; the banner shows what was
-detected). Select a supported mode with `--std c17`, or switch mid-session with
-`%std c17` / `%std default`. One exception: when the compiler's default mode
-cannot compile `_Generic`, c-shell tries `c17` and then `c11`, and the banner
-reports an automatic raise.
+(`gnu23` for FTLC and GCC 16, `gnu17` for Clang and `clang-repl`; the banner
+shows what was detected). Select a supported mode with `--std c17`, or switch
+mid-session with `%std c17` / `%std default`. One exception: when the
+compiler's default mode cannot compile `_Generic`, c-shell tries `c17` and then
+`c11`, and the banner reports an automatic raise. In `--resident` mode, `%cc`
+accepts only another working `clang-repl` binary (resetting the session on
+switch) and rejects other compilers without clearing state; `%std` restarts
+`clang-repl` under the new standard and replays the session journal when
+compatible.
 
 Terminal handling is automatic: when stdout is not a terminal (or `TERM=dumb`,
 or `NO_COLOR` is set) colors are off; when stdin is not a terminal the banner,

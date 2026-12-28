@@ -227,8 +227,11 @@ windows-buffer-overrun = 检测到栈缓冲区溢出
 compiler-cannot-build = {$path}（无法构建可运行的程序）
 compiler-standard-unsupported = {$path}（不支持请求的标准 {$standard}）
 compiler-printer-unsupported = {$path}（当前模式无法编译值打印器）
-compiler-resident-ftlc-unsupported = {$path}（FTLC 不支持 --resident 所需的共享库；请不带 --resident 使用重放模式，或改用 clang/gcc）
-compiler-resident-unsupported = {$path}（无法构建 --resident 所需的共享库）
+compiler-resident-requires-clang-repl = {$path}（--resident 需要 clang-repl，不会回退到其他编译器）
+compiler-resident-not-found =
+    --resident 常驻模式需要 clang-repl（已尝试：{$tried}）。
+    --resident 模式不会回退到其他编译器。
+    请安装 LLVM clang-repl、通过 --cc 指定 clang-repl 路径，或不带 --resident 运行重放模式。
 compiler-not-found =
     未找到可用的 C 编译器（已尝试：{$tried}）。
     c-shell 需要能够编译其 C11 风格值打印器的语言模式。
@@ -238,13 +241,14 @@ compiler-windows-note =
 compiler-default-std = 默认标准
 compiler-default-std-value = 默认标准 {$standard}
 compiler-auto-std = -std={$selected}，已自动提升：默认模式 {$default} 不支持 _Generic
-arg-resident = 将会话状态保存在常驻进程中，而不是反复重放
+arg-resident = 使用 clang-repl 常驻保存会话状态，而不是反复重放
 resident-unsupported = 常驻模式无法处理此输入：{$reason}
 resident-platform = 此平台暂不支持 --resident
 resident-type-in-use = `{$name}` 仍被先前的定义使用；请先执行 %reset，再在常驻模式下重新定义
-resident-runner-error = 常驻进程出错：{$error}
+resident-runner-error = clang-repl 会话出错：{$error}
 resident-slots-exhausted = 常驻模式的变量槽位已用尽；请执行 %reset
-resident-compiler-reset = 编译器已更换，常驻会话已清空
+resident-compiler-reset = clang-repl 已更换，常驻会话已清空
+resident-std-reset = 语言标准已更换，常驻会话已清空
 check-resident-unavailable = 常驻模式下无法使用 %check；请不带 --resident 重新启动后使用运行时检查。
 timeit-state-warning-resident = “%timeit 输入”直接在当前会话状态上运行，可能被重复执行；它对 C 状态的修改会被保留
 resident-side-effects = 常驻模式只允许输出，不允许读取输入或修改文件、进程、环境的调用：{$calls}。需要时请不使用 --resident 运行。

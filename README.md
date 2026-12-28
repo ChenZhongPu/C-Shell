@@ -27,9 +27,9 @@
   ·
   <a href="#usage--commands">Usage</a>
   ·
-  <a href="#performance">Performance</a>
+  <a href="PERFORMANCE.md">Performance</a>
   ·
-  <a href="#modes--documentation">Docs</a>
+  <a href="#architecture--modes">Architecture &amp; Docs</a>
 </p>
 
 <p align="center">
@@ -62,10 +62,11 @@ Out[5]: 1
 
 ## Highlights
 
-- **Real compilers, real answers.** [FTLC](https://github.com/rysana-os/ftlc)
-  (recommended and preferred by default for fast single-process builds),
-  LLVM/Apple Clang, and GNU GCC (WinLibs on Windows) determine language rules,
-  ABI behavior, warnings, and errors — never an interpreter approximation.
+- **Dual-backend architecture.** Default **Replay** mode uses
+  [FTLC](https://github.com/rysana-os/ftlc) (recommended), LLVM/Apple Clang, or
+  GNU GCC (WinLibs on Windows); opt-in `--resident` **Persistent state** mode
+  uses LLVM `clang-repl` for millisecond incremental JIT evaluation — always
+  real toolchains, never an interpreter approximation.
 - **Stateful C sessions.** Declarations, statements, functions, and types carry
   forward while preserving real C scope rules (shadowing on local rebinds,
   in-place file-scope replacement).
@@ -87,13 +88,17 @@ compilers: **[FTLC](https://github.com/rysana-os/ftlc) (recommended)**, Clang
 compatibility surface.
 
 > [!TIP]
-> **FTLC is recommended for everyday REPL use.** Because default replay mode
-> recompiles on every turn, FTLC's single-process direct-to-machine-code build
-> cuts evaluation latency roughly in half while defaulting to C23 (`gnu23`) and
-> bundling its own runtime and math library (no MinGW/WinLibs setup needed on
-> Windows). `c-shell` selects `ftlc` automatically whenever it is on `PATH`,
-> and falls back to `clang` or `gcc` automatically when FTLC is unavailable (or
-> when using `--resident`, which requires shared libraries).
+> **Which backend should you choose?**
+> - **Default replay mode (full features) — FTLC recommended:** supports
+>   `%check`, VLAs, `scanf`/stdin tape, and file/process I/O, while FTLC's
+>   single-process build cuts replay latency roughly in half (~30 ms vs. ~60 ms
+>   for GCC/Clang), defaults to C23 (`gnu23`), and bundles its own runtime/math
+>   library (no MinGW setup needed on Windows). `c-shell` auto-selects `ftlc`
+>   when on `PATH` and falls back to `clang` or `gcc`.
+> - **Lowest latency & persistent state — `--resident` (`clang-repl`):** runs
+>   incremental steps in **~3 ms** (~10× faster than FTLC replay) and avoids
+>   re-executing heavy loops, at the tradeoff of requiring LLVM `clang-repl`
+>   (no fallback) and disabling `%check`, VLAs, and non-output I/O.
 
 ### 1. Install a C compiler
 
@@ -116,6 +121,12 @@ irm https://ftlc.sh/install.ps1 | iex
 - **Windows:** install WinLibs GCC (or another MinGW-w64 GCC/Clang) and put its
   `bin` directory on `PATH`. MSVC (`cl.exe`) and `clang-cl` are not supported.
 
+**Optional — LLVM `clang-repl` (for `--resident` persistent-state mode):**
+- **Linux:** install `clang` / `clang-tools` (LLVM 18+ ships `clang-repl`).
+- **macOS:** `brew install llvm` (Xcode Command Line Tools omits `clang-repl`;
+  put Homebrew LLVM's `bin` on `PATH` or pass `--cc /path/to/clang-repl`).
+- **Windows:** install an official LLVM release containing `clang-repl.exe`.
+
 ### 2. Install c-shell
 
 ```sh
@@ -136,7 +147,7 @@ c-shell                              # auto-detect: ftlc (default) → clang →
 c-shell --cc clang --std c23         # request compiler and language standard
 c-shell --timeout 30                 # deadline for each compile and program run
 c-shell --lang zh                    # force Chinese UI (use en for English)
-c-shell --resident                   # keep state in a resident runner (uses clang/gcc)
+c-shell --resident                   # persistent state via clang-repl (no fallback)
 c-shell --web                        # open a local-only browser terminal
 c-shell --web --no-open              # print its local URL without opening it
 c-shell -e 'sizeof(long)'            # evaluate and exit (bare value on stdout)
@@ -177,53 +188,29 @@ See **[COMMANDS.md](COMMANDS.md)** for full examples of every command,
 multi-line continuation, local shadowing / file-scope redefinition, Tab
 completion, and `--web` browser terminal details.
 
-## Performance
+## Architecture & Modes
 
-In the default **replay mode**, every input reassembles and recompiles the full
-session. A natural question is whether compile time noticeably worsens once a
-session accumulates many statements (e.g., 200 statements).
+<p align="center">
+  <img src="c-shell.svg" alt="c-shell architecture: Compiler Backend (Replay) and Incremental Backend (Clang-Repl Persistent state)" width="460">
+</p>
 
-Measured on Linux (`x86_64`, release build, median of 9 runs via
-`benchmark_replay_scaling`, mixed declarations and arithmetic updates followed
-by evaluating `base + 1`):
+`c-shell` keeps one interactive frontend (highlighting, auto-pairing/alignment,
+completion, history, `%type`/`%bits`/`%utf8`/`%where`) on top of two backends:
 
-| Retained statements | FTLC `0.4.28` total (ms) | GCC `16.2.1` total (ms) | Clang `23.1.7` total (ms) |
-|---:|---:|---:|---:|
-| 0 | 26.1 | 57.1 | 57.9 |
-| 50 | 31.3 | 56.9 | 67.3 |
-| 200 | 31.6 | 56.2 | 66.6 |
-| 500 | 36.7 | 56.4 | 61.9 |
-| 1000 | 36.9 | 61.8 | 62.4 |
+| Mode | Flag | Backend | Behavior |
+| --- | --- | --- | --- |
+| **Replay** (default) | *(none)* | `ftlc` → `clang` → `gcc` | Recompiles the full session per turn; supports `%check`, VLAs, and recorded stdin replay |
+| **Persistent state** | `--resident` | LLVM `clang-repl` (no fallback) | Loads headers once (~33 ms cold first turn) and JITs incremental steps (~3 ms) in one process; errors immediately if `clang-repl` is missing (`%check`, VLAs, and non-output side effects disabled) |
 
-- **200 statements cause no noticeable slowdown.** Fixed per-invocation costs
-  (process startup, standard-header preprocessing, and linking) dominate over
-  compiling a few hundred statements — even up to 1,000 statements, compile and
-  total turn time stay nearly flat.
-- **FTLC keeps turns around ~30 ms** (~2× faster than GCC/Clang) because it
-  compiles in a single process without external assemblers or linkers.
-- **When replay can get slow:** if earlier statements contain heavy *runtime*
-  loops or I/O that re-run on every input. In that case, use `--resident` (with
-  Clang or GCC) so earlier steps stay in memory instead of replaying.
-
-See **[PERFORMANCE.md](PERFORMANCE.md)** for compile-only vs. total breakdowns,
-strategy-cache benchmarks, and commands to reproduce these numbers locally.
-
-## Modes & Documentation
-
-By default `c-shell` runs in **replay mode** (FTLC → Clang → GCC, supports
-`%check`, VLAs, and recorded stdin replay). Pass `--resident` for the
-experimental **resident (Step-DLL) mode**, which keeps live variables in a
-long-lived runner process by compiling each step into a shared library (uses
-Clang or GCC and automatically skips FTLC; `%check`, VLAs, and non-output side
-effects are disabled).
+### Documentation
 
 | Document | Contents |
 | --- | --- |
 | **[COMMANDS.md](COMMANDS.md)** ([中文](COMMANDS.zh-CN.md)) | Full `%` command reference, continuation, rebinding, completion, and `--web` |
-| **[PERFORMANCE.md](PERFORMANCE.md)** | 0–1000 statement replay scaling across FTLC/GCC/Clang and strategy-cache data |
-| **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)** | Replay model, stdin tape, `_Generic` printing, diagnostic remapping, caching |
+| **[PERFORMANCE.md](PERFORMANCE.md)** | 0–1000 statement scaling for Replay (FTLC/GCC/Clang) vs. `--resident` (`clang-repl`), cold-start, heavy-loop & strategy-cache benchmarks |
+| **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)** | Replay model, `clang-repl` incremental backend, stdin tape, `_Generic` printing, caching |
 | **[LIMITATIONS.md](LIMITATIONS.md)** | Security boundaries, stdin scope, value-printing & resident-mode limits |
-| **[DESIGN.md](DESIGN.md)** | Architecture decisions, resident design notes, and contributor pitfalls |
+| **[DESIGN.md](DESIGN.md)** | Architecture decisions, `clang-repl` design notes, and contributor pitfalls |
 
 ## Development
 

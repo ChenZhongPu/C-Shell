@@ -1,57 +1,81 @@
 # Evaluation Performance
 
-Every ordinary query in default replay mode compiles and runs the complete
-retained C program. Two factors keep interactive latency low: choosing a fast
-single-process compiler ([FTLC](https://github.com/rysana-os/ftlc) by default),
-and caching a compiler-confirmed printing strategy (never an executable,
-expression result, or initialized C state). No new shell commands are needed.
+`c-shell` offers two evaluation backends with distinct latency profiles:
 
-## Replay scaling with retained statements (0–1000)
+- **Default replay mode (`ftlc` → `clang` → `gcc`)** compiles and runs the
+  complete retained C program on every turn. Choosing a single-process compiler
+  ([FTLC](https://github.com/rysana-os/ftlc) by default) and caching the
+  compiler-confirmed printing strategy keep replay responsive (~30 ms/turn).
+- **Persistent-state resident mode (`--resident`, LLVM `clang-repl`)** loads
+  the standard-header prelude once at startup (~33 ms cold first turn) and
+  JIT-compiles each incremental step inside one live process (~2.4–3.1 ms/turn)
+  without re-running earlier statements.
+
+## Replay vs. Resident scaling with retained statements (0–1000)
 
 A common concern with full-program replay is whether compile time degrades as
 a session accumulates hundreds of statements (for example, 200 retained
-statements). Measured on Linux (`x86_64`) with the release test profile using
-`benchmark_replay_scaling` (median of 9 runs after warmup; mixed declarations
-and arithmetic updates, followed by evaluating `base + 1`):
+statements), and how much faster `--resident` (`clang-repl`) is on the same
+workload. Measured on Linux (`x86_64`) with the release test profile using
+`benchmark_replay_scaling` and `benchmark_resident_scaling` (median of 9 runs
+after warmup; mixed declarations and arithmetic updates — 75% variable
+declarations, 25% updates — followed by evaluating `base + 1`):
 
-| Retained statements | FTLC `0.4.28` compile / total (ms) | GCC `16.2.1` compile / total (ms) | Clang `23.1.7` compile / total (ms) |
-|---:|---:|---:|---:|
-| 0 | 30.6 / 26.1 | 46.7 / 57.1 | 61.0 / 57.9 |
-| 50 | 25.7 / 31.3 | 46.3 / 56.9 | 66.2 / 67.3 |
-| 100 | 30.9 / 31.8 | 55.9 / 51.6 | 61.0 / 57.4 |
-| 200 | 26.1 / 31.6 | 51.0 / 56.2 | 66.4 / 66.6 |
-| 500 | 30.8 / 36.7 | 56.0 / 56.4 | 56.1 / 61.9 |
-| 1000 | 30.8 / 36.9 | 61.1 / 61.8 | 61.6 / 62.4 |
+| Retained statements (live vars) | Replay FTLC `0.4.28` compile / total (ms) | Replay GCC `16.2.1` compile / total (ms) | Replay Clang `23.1.7` compile / total (ms) | `--resident` `clang-repl 23.1.7` expr / stmt (ms) |
+|---:|---:|---:|---:|---:|
+| 0 (1) | 30.6 / 26.1 | 46.7 / 57.1 | 61.0 / 57.9 | **3.1 / 2.5** |
+| 50 (39) | 25.7 / 31.3 | 46.3 / 56.9 | 66.2 / 67.3 | **3.0 / 2.4** |
+| 100 (76) | 30.9 / 31.8 | 55.9 / 51.6 | 61.0 / 57.4 | **2.9 / 2.3** |
+| 200 (151) | 26.1 / 31.6 | 51.0 / 56.2 | 66.4 / 66.6 | **3.1 / 2.4** |
+| 500 (376) | 30.8 / 36.7 | 56.0 / 56.4 | 56.1 / 61.9 | **3.0 / 2.4** |
+| 1000 (751) | 30.8 / 36.9 | 61.1 / 61.8 | 61.6 / 62.4 | **3.0 / 2.4** |
 
-*(Note: `c-shell`'s deadline-aware child-process polling rounds wait checks to
-~5 ms steps, so small differences between adjacent rows and between isolated
-`compile_ms` and `total_ms` fall within one poll interval. Direct compiler
-invocations without polling measure ~17–23 ms for FTLC, ~43–48 ms for GCC, and
-~53–54 ms for Clang from 0 to 200 statements.)*
+*(Note: In replay mode, `c-shell`'s deadline-aware child-process polling rounds
+wait checks to ~5 ms steps, so small differences between adjacent rows and
+between isolated `compile_ms` and `total_ms` fall within one poll interval.
+Direct compiler invocations without polling measure ~17–23 ms for FTLC,
+~43–48 ms for GCC, and ~53–54 ms for Clang from 0 to 200 statements.)*
+
+### Resident (`--resident` / `clang-repl`) startup & heavy-loop follow-up
+
+| Scenario (`benchmark_resident_scaling`, release, Linux `x86_64`) | `--resident` (`clang-repl 23.1.7`) | Replay FTLC `0.4.28` | Replay GCC `16.2.1` | Replay Clang `23.1.7` |
+|---|---:|---:|---:|---:|
+| Cold first turn (spawn `clang-repl` + load 14-header prelude + `1 + 1`, median of 5) | **33.0 ms** | — | — | — |
+| Query `(long long)acc` after a retained 50M-iteration `volatile` sum loop (median of 5) | **3.1 ms** | 51.5 ms | 66.7 ms | 91.9 ms |
 
 Key takeaways:
 
-- **200 statements add almost no noticeable compile-time overhead.** Fixed
-  per-invocation costs (process launch, parsing the pre-included standard
-  headers and runtime prelude, and linking) dominate over compiling a few
-  hundred lines of ordinary C. Even at 1,000 statements, total latency grows
-  only slightly.
+- **In replay mode, 200 statements add almost no noticeable compile-time
+  overhead.** Fixed per-invocation costs (process launch, parsing the
+  pre-included standard headers and runtime prelude, and linking) dominate over
+  compiling a few hundred lines of ordinary C. Even at 1,000 statements, total
+  latency grows only slightly.
 - **FTLC cuts replay latency roughly in half** (~30 ms end-to-end vs ~56–67 ms
   for GCC/Clang) because it compiles in a single process without spawning
   separate assemblers or external linkers.
-- **What actually slows down replay is runtime work, not statement count.**
-  If earlier statements contain expensive loops or I/O that must re-execute on
-  every turn, use `--resident` (with Clang or GCC) to keep state live in a
-  resident runner instead of replaying it.
+- **`--resident` (`clang-repl`) delivers ~3 ms incremental turns** (~10× faster
+  than FTLC replay and ~19–22× faster than GCC/Clang replay) after a single
+  ~33 ms startup turn. Because each incremental step binds only the persistent
+  variable slots actually referenced by that step (unless an opaque `#`/`##`/
+  variadic user macro is defined), turn latency stays flat at **~3.0 ms** even
+  with 1,000 retained statements and 751 live variables.
+- **Avoids re-executing heavy runtime work:** after a retained 50M-iteration
+  loop, `--resident` answers follow-up queries in **3.1 ms** because `acc` is
+  already computed in memory, whereas replay mode must re-run the loop on every
+  input (51–92 ms). Note that crash/timeout recovery in `--resident` restarts
+  `clang-repl` and replays the committed journal (~33 ms + ~2–3 ms per
+  committed step).
 
-Run this scaling benchmark on your machine with:
+Run these scaling benchmarks on your machine with:
 
 ```sh
-# With ftlc on PATH (default)
+# Replay scaling with ftlc on PATH (default)
 env -u CC cargo test --release --bin c-shell benchmark_replay_scaling -- --ignored --nocapture
-# Or compare explicitly against GCC / Clang
+# Replay scaling explicitly against GCC / Clang
 CC=gcc cargo test --release --bin c-shell benchmark_replay_scaling -- --ignored --nocapture
 CC=clang cargo test --release --bin c-shell benchmark_replay_scaling -- --ignored --nocapture
+# Resident (clang-repl) startup, 0–1000 scaling, and heavy-loop follow-up
+cargo test --release --bin c-shell benchmark_resident_scaling -- --ignored --nocapture
 ```
 
 ## Strategy-cache measurement (before / after)

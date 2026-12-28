@@ -33,16 +33,16 @@
 
 ## Resident mode (`--resident`)
 
-- **Experimental.** Resident mode compiles each step to a shared library, so it requires Clang or GCC (WinLibs/MinGW-w64 on Windows); FTLC writes static executables without shared libraries and is skipped automatically when `--resident` is used (`--cc ftlc` and `%cc ftlc` are rejected in resident mode). `cl.exe` and `clang-cl` are not supported.
+- **Requires LLVM `clang-repl` (no fallback).** Resident mode drives `clang-repl --Xcc=-xc` as its incremental JIT backend. If `clang-repl` is not on `PATH` (or `--cc` does not point to a working `clang-repl` binary), `c-shell --resident` exits with an error rather than falling back to `ftlc`, `clang`, or `gcc`.
 - **`%check` is unavailable.** Resident mode rejects runtime checks before probing or executing code; restart without `--resident` to use them.
-- **Changing compilers clears the resident session.** `%cc` resets the state when the selected compiler changes; `%std` keeps it.
+- **Switching `clang-repl` clears the resident session.** `%cc` in resident mode accepts only another working `clang-repl` binary (clearing state on switch) and rejects non-`clang-repl` compilers without clearing state. `%std` restarts `clang-repl` under the new standard and replays the journal (clearing only if retained steps fail under the new standard).
 - **No variable-length arrays.** Their size cannot be recovered from a declaration, so steps compile with `-Werror=vla`.
-- **A type that earlier definitions still use cannot be redefined** until `%reset`; functions and macros can.
+- **A type that earlier definitions still use cannot be redefined** until `%reset`; unused types, functions, and macros can.
 - **Declarations are one construct per input.** Mixing declarations and statements in one input is rejected, and variables of an anonymous struct/union/enum type are not supported.
-- **A crash, timeout or interrupt restarts the runner** and silently replays the journal of successful steps, so side effects of those steps can repeat in that case.
+- **A crash, timeout or interrupt restarts `clang-repl`** and silently replays the journal of successful steps, so side effects of those steps can repeat in that case.
 - **Output overflow rejects the input and restores the journaled state.** Output is limited to 8 MiB per stream; a step that exceeds the limit is not retained.
-- **Variable references are bound after preprocessing.** Resident steps run the compiler's preprocessor, then resolve references against persistent storage while respecting local declarations and struct members. This adds a compiler invocation per step; resident mode does not guarantee lower prompt latency.
-- **Magic commands read the live state.** `%type`, `%bits`, `%utf8/16/32`, `%time` and `%timeit` run inside the resident runner and nothing is replayed. `%timeit` runs against the live session, like IPython, so `%timeit n++` really changes `n`.
+- **User macro expansion for slot binding is lightweight.** Object-like and standard function-like `#define` macros defined in the session are expanded in memory before AST variable binding so macros referencing persistent variables respect local shadowing and struct members. Macros using `#` stringification, `##` token pasting, or variadic parameters are left to `clang-repl`'s preprocessor directly.
+- **Magic commands read the live state.** `%type`, `%bits`, `%utf8/16/32`, `%time` and `%timeit` run inside `clang-repl` and nothing is replayed. `%timeit` compiles its loop function once and invokes it against the live session, like IPython, so `%timeit n++` really changes `n`.
 - **Source views are reconstructions.** In resident mode, `%src` uses nested scopes for variable rebindings, but function or type redefinitions may still appear multiple times and yield invalid C. Live changes from probes or `%timeit` are not captured. `%src --raw` shows replay-backend scaffolding rather than resident step source.
 - **Only output is allowed.** Resident mode refuses (before compiling) calls that read input or change files, processes or the environment, such as `scanf`, `getchar`, `fopen`, `system`, `remove` or `setenv`; `printf`, `puts`, `fprintf`, `fputs`, `fflush` and `write` are fine. The check is lexical, so a call made through a function pointer is not seen. This keeps crash recovery safe: replaying the journal can only repeat output. Use replay mode (no `--resident`) for I/O.
 - **Not yet covered:** live output streaming.
@@ -52,8 +52,4 @@
 - **Process cleanup follows the launched process tree.** On Unix, the process group is killed when each run ends; a child that explicitly creates a new session with `setsid` can still escape. On Windows, each run is contained in a Job Object that is closed when the run ends.
 - **No session save/load.** The input history is bounded (up to 1000 lines) within the current process memory/file session, but session state cannot be saved to a file or loaded across launches.
 - **Supported compilers are FTLC, Clang, and GCC; MSVC is not supported.** In replay mode, c-shell prefers FTLC when available and falls back to Clang and GCC across Linux, macOS, and Windows. On Windows, install FTLC (standalone PE binaries) or WinLibs/MinGW-w64 GCC/Clang with its `bin` directory on `PATH`; release binaries are built for `x86_64-pc-windows-gnu`. `cl.exe` and `clang-cl` are not supported. On FTLC, `%check` supports UndefinedBehaviorSanitizer (`-fsanitize=undefined`) but not AddressSanitizer.
-- **Windows verification uses native WinLibs CI.** The Windows job runs the end-to-end tests with GCC, including resident mode, and checks switching to Clang. Other Windows compiler configurations are not covered by the full suite.
-  Runtime-check execution tests skip when sanitizer runtimes are unavailable;
-  Linux GCC/Clang and macOS jobs require both ASan and UBSan, and Linux FTLC
-  requires UBSan. Resident `%check` rejection is tested on all supported
-  platforms.
+- **CI verification spans Linux, macOS, and Windows.** Linux jobs test replay mode across FTLC, GCC, and Clang (plus `clang-repl` resident mode when `clang-repl` is installed); macOS tests Clang and Windows tests WinLibs GCC. Runtime-check execution tests skip when sanitizer runtimes are unavailable (Linux GCC/Clang and macOS require ASan + UBSan; Linux FTLC requires UBSan). Missing-`clang-repl` no-fallback rejection is tested on every platform.

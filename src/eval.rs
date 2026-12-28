@@ -135,10 +135,10 @@ pub struct Evaluator {
     runtime_checks: Option<Checks>,
     check_cache: std::collections::HashMap<Request, std::result::Result<Checks, String>>,
     expr_plans: std::cell::RefCell<ExprPlans>,
-    /// Step-DLL backend, when `--resident` is active.
+    /// Incremental `clang-repl` backend, when `--resident` is active.
     #[cfg(any(unix, windows))]
     resident: Option<std::cell::RefCell<resident::Resident>>,
-    // Drop the runner before deleting its directory: Windows locks loaded DLLs.
+    // Drop `clang-repl` before deleting its temporary step directory.
     dir: tempfile::TempDir,
 }
 
@@ -184,12 +184,26 @@ impl Evaluator {
         }
     }
 
-    /// Forget resident state (the runner is restarted lazily).
+    /// Forget resident state (the `clang-repl` process is restarted lazily).
     pub fn reset_resident(&mut self) {
         #[cfg(any(unix, windows))]
         if let Some(resident) = &mut self.resident {
             resident.get_mut().reset();
         }
+    }
+
+    /// Restart `clang-repl` under an updated language standard and replay the
+    /// committed journal. Returns `false` if the journal could not be replayed
+    /// and resident state had to be cleared.
+    pub fn restart_resident_for_std(&mut self) -> bool {
+        #[cfg(any(unix, windows))]
+        if let Some(resident) = self.resident.take() {
+            let mut inner = resident.into_inner();
+            let kept = inner.restart_for_std(self);
+            self.resident = Some(std::cell::RefCell::new(inner));
+            return kept;
+        }
+        true
     }
 
     fn src_path(&self) -> PathBuf {
@@ -2226,6 +2240,161 @@ mod tests {
             total_ms.sort_by(f64::total_cmp);
             println!("{count},{:.2},{:.2}", compile_ms[4], total_ms[4]);
         }
+    }
+
+    /// Measure `--resident` (`clang-repl`) cold startup (spawn + prelude) and
+    /// incremental evaluation latency across 0 to 1000 retained statements on
+    /// the same mixed workload as `benchmark_replay_scaling`, plus a retained
+    /// compute-loop scenario showing how persistent state avoids re-execution.
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[ignore = "real-compiler performance measurement"]
+    fn benchmark_resident_scaling() {
+        let tc = crate::toolchain::Toolchain::detect_for_resident(None, None).unwrap();
+        println!("compiler: {}", tc.version);
+
+        // Warm up OS caches for the clang-repl binary.
+        {
+            let mut warm_ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+            warm_ev.enable_resident().unwrap();
+            let warm_session = Session::default();
+            let _ = warm_ev.eval(&warm_session, "1 + 1").unwrap();
+        }
+
+        // Measure cold first turn (spawning clang-repl + loading prelude + first statement).
+        let mut startup_ms = Vec::new();
+        for _ in 0..5 {
+            let mut ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+            ev.enable_resident().unwrap();
+            let session = Session::default();
+            let t0 = std::time::Instant::now();
+            let Eval::Done(out) = ev.eval(&session, "1 + 1").unwrap() else {
+                panic!("resident startup failed");
+            };
+            assert_eq!(out.value.as_deref(), Some("2"));
+            startup_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        startup_ms.sort_by(f64::total_cmp);
+        println!("startup_first_turn_ms,{:.2}", startup_ms[2]);
+
+        // Measure incremental evaluation latency as live statements/variables accumulate.
+        println!("statements,live_vars,expr_ms,stmt_ms");
+        let mut ev = Evaluator::new(tc.clone(), Duration::from_secs(30)).unwrap();
+        ev.enable_resident().unwrap();
+        let mut session = Session::default();
+        let _ = ev.eval(&session, "int base = 1;").unwrap();
+        session.commit("int base = 1;", Slot::Stmt);
+
+        let mut committed = 0usize;
+        let mut live_vars = 1usize;
+        for target in [0, 50, 100, 200, 500, 1000] {
+            while committed < target {
+                let i = committed;
+                let stmt = match i % 4 {
+                    0 => {
+                        live_vars += 1;
+                        format!("int v_{i} = {i};")
+                    }
+                    1 => {
+                        live_vars += 1;
+                        format!("double d_{i} = {i} * 0.5;")
+                    }
+                    2 => format!("v_{} += {i};", i - 2),
+                    _ => {
+                        live_vars += 1;
+                        format!("int s_{i} = v_{} + (int)d_{};", i - 3, i - 2)
+                    }
+                };
+                let Eval::Done(done) = ev.eval(&session, &stmt).unwrap() else {
+                    panic!("resident setup failed at {i}: {stmt}");
+                };
+                assert!(
+                    done.abnormal.is_none(),
+                    "abnormal at {i}: {:?}",
+                    done.abnormal
+                );
+                session.commit(&stmt, done.slot);
+                committed += 1;
+            }
+
+            // Warm up once at this history size.
+            let Eval::Done(warm) = ev.eval(&session, "base + 1").unwrap() else {
+                panic!("resident warmup failed");
+            };
+            assert_eq!(warm.value.as_deref(), Some("2"));
+
+            let mut expr_ms = Vec::new();
+            let mut stmt_ms = Vec::new();
+            for _ in 0..9 {
+                let t0 = std::time::Instant::now();
+                let Eval::Done(out) = ev.eval(&session, "base + 1").unwrap() else {
+                    panic!("resident expr eval failed");
+                };
+                assert_eq!(out.value.as_deref(), Some("2"));
+                expr_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = std::time::Instant::now();
+                let Eval::Done(out) = ev.eval(&session, "base += 0;").unwrap() else {
+                    panic!("resident stmt eval failed");
+                };
+                assert!(out.abnormal.is_none());
+                stmt_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            expr_ms.sort_by(f64::total_cmp);
+            stmt_ms.sort_by(f64::total_cmp);
+            println!("{target},{live_vars},{:.2},{:.2}", expr_ms[4], stmt_ms[4]);
+        }
+
+        // Compare retained heavy-compute statement (a ~100ms loop) between
+        // resident mode and replay mode on the subsequent `acc` query.
+        let heavy =
+            "volatile long long acc = 0; for (long long k = 0; k < 50000000LL; ++k) acc += k;";
+        let mut res_ev = Evaluator::new(tc, Duration::from_secs(30)).unwrap();
+        res_ev.enable_resident().unwrap();
+        let mut res_session = Session::default();
+        let _ = res_ev
+            .eval(&res_session, "volatile long long acc = 0;")
+            .unwrap();
+        res_session.commit("volatile long long acc = 0;", Slot::Stmt);
+        let _ = res_ev
+            .eval(
+                &res_session,
+                "for (long long k = 0; k < 50000000LL; ++k) acc += k;",
+            )
+            .unwrap();
+        res_session.commit(
+            "for (long long k = 0; k < 50000000LL; ++k) acc += k;",
+            Slot::Stmt,
+        );
+        let mut res_heavy_ms = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let Eval::Done(out) = res_ev.eval(&res_session, "(long long)acc").unwrap() else {
+                panic!("resident heavy query failed");
+            };
+            assert_eq!(out.value.as_deref(), Some("1249999975000000"));
+            res_heavy_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        res_heavy_ms.sort_by(f64::total_cmp);
+
+        let replay_tc = crate::toolchain::Toolchain::detect(None, None).unwrap();
+        let replay_ev = Evaluator::new(replay_tc.clone(), Duration::from_secs(30)).unwrap();
+        let mut replay_session = Session::default();
+        replay_session.commit(heavy, Slot::Stmt);
+        let mut replay_heavy_ms = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let Eval::Done(out) = replay_ev.eval(&replay_session, "(long long)acc").unwrap() else {
+                panic!("replay heavy query failed");
+            };
+            assert_eq!(out.value.as_deref(), Some("1249999975000000"));
+            replay_heavy_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        replay_heavy_ms.sort_by(f64::total_cmp);
+        println!(
+            "heavy_loop_followup_ms,resident={:.2},replay({})={:.2}",
+            res_heavy_ms[2], replay_tc.version, replay_heavy_ms[2]
+        );
     }
 
     #[test]

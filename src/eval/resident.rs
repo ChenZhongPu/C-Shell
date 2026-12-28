@@ -1,165 +1,49 @@
-//! Resident ("Step-DLL") evaluation backend.
+//! Resident incremental evaluation backend powered by LLVM `clang-repl`.
 //!
-//! Instead of rebuilding and rerunning the whole session for every input, a
-//! long-lived runner process keeps the session's state. Each input becomes one
-//! small shared library exporting an entry point, which the runner loads and
-//! calls with a table of heap slots:
+//! Instead of rebuilding and rerunning the whole session on every input, a
+//! long-lived `clang-repl --Xcc=-xc` child process keeps compiled code,
+//! types, functions, and heap state alive in memory:
 //!
-//! * a variable lives in a slot; later steps reach it through `(*cs_pN)`.
-//!   References are bound after preprocessing, respecting C scopes and members,
-//!   so `&x`, `sizeof x` and assignment keep their C meaning;
-//! * a function is compiled once under a unique symbol (`cs_fn_f_7`) that a
-//!   macro maps `f` to, so redefining it simply binds the name to a new symbol;
-//! * types, macros and includes are re-included in every step.
-//!
-//! The journal of successful steps is only a recovery aid: if the runner dies,
-//! times out or is interrupted it is restarted and the journal is replayed
-//! silently. Variable-length arrays are rejected (`-Werror=vla`) because their
-//! size cannot be recovered from a declaration alone.
+//! * startup loads the standard-header and value-printing prelude once;
+//! * each input becomes a small temporary C file loaded via `#include` whose
+//!   `__attribute__((constructor))` runs only if parsing/type-checking succeeds;
+//! * session variables live in persistent heap slots (`cs_slot[k]`) reached
+//!   through typed local pointers (`(*cs_pK)`), preserving dynamic
+//!   initializers, `const`, inferred array bounds, pointer addresses, and
+//!   shadowing redeclarations;
+//! * functions compile under unique symbols (`cs_fn_f_7`) bound via `#define`,
+//!   so redefining a function updates later inputs without changing earlier
+//!   callers;
+//! * a trailing `cs_sync(id);` sentinel on both stdout and stderr bounds every
+//!   step deterministically, separating compiler diagnostics from program
+//!   output and recovering cleanly from crashes, timeouts, or output overflow
+//!   by restarting `clang-repl` and replaying the committed journal.
 
 use super::{Eval, Evaluator, Outcome, describe_abnormal, split_new};
-use crate::codegen::{self, M_DIM, M_DONE, M_NEW, Slot};
-use crate::decl::{self, Analysis, FileItem, FuncDef, Plan, VarDecl};
+use crate::codegen::{self, M_DIM, M_NEW, M_SYNC, Slot};
+use crate::decl::{self, Analysis, FileItem, FuncDef, ItemKind, Plan, VarDecl};
 use crate::session::Session;
+use crate::toolchain::include_directive;
 use crate::{errmap, i18n, lex, proc};
-use anyhow::Result;
-use std::ffi::c_void;
-use std::io::{BufRead, Read, Write};
+use anyhow::{Context, Result, bail};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 mod bindings;
 
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-use unix as platform;
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows as platform;
-
-/// Number of heap slots the runner can address. The final slot is reserved
-/// for a per-run argument and never holds a variable.
+/// Number of heap slots `cs_slot` holds inside `clang-repl`.
 const SLOT_CAP: usize = 1 << 16;
 
-#[cfg(target_os = "macos")]
-const SHARED_FLAGS: &[&str] = &[
-    "-dynamiclib",
-    "-fPIC",
-    "-Werror=vla",
-    "-Wl,-undefined,dynamic_lookup",
-];
-#[cfg(all(unix, not(target_os = "macos")))]
-const SHARED_FLAGS: &[&str] = &["-shared", "-fPIC", "-Werror=vla"];
-
-#[cfg(target_os = "macos")]
-const LIB_EXT: &str = "dylib";
-#[cfg(all(unix, not(target_os = "macos")))]
-const LIB_EXT: &str = "so";
-
-#[cfg(windows)]
-const SHARED_FLAGS: &[&str] = &["-shared", "-Werror=vla", "-Wl,--exclude-all-symbols"];
-#[cfg(windows)]
-const LIB_EXT: &str = "dll";
-
-/// Verify that `tc` can compile and link a tiny resident step shared library
-/// with the exact platform flags used by `Resident::compile`.
-pub(crate) fn probe_shared_library(tc: &crate::toolchain::Toolchain, timeout: Duration) -> bool {
-    let Ok(dir) = tempfile::tempdir() else {
-        return false;
-    };
-    let source = dir.path().join("probe_step.c");
-    let library = dir.path().join(format!("probe_step.{LIB_EXT}"));
-    if std::fs::write(
-        &source,
-        "void cs_step_0(void **cs_slot) { (void)cs_slot; }\nvoid cs_flush_0(void) {}\n",
-    )
-    .is_err()
-    {
-        return false;
-    }
-    let mut args = tc.compile_args(&source, &library);
-    args.splice(0..0, SHARED_FLAGS.iter().map(|flag| flag.to_string()));
-    #[cfg(windows)]
-    {
-        let definition = dir.path().join("probe_step.def");
-        let import_library = library.with_extension("dll.a");
-        if std::fs::write(&definition, "EXPORTS\n    cs_step_0\n    cs_flush_0\n").is_err() {
-            return false;
-        }
-        args.extend([
-            "-x".to_string(),
-            "none".to_string(),
-            definition.display().to_string(),
-            "-Xlinker".to_string(),
-            "--out-implib".to_string(),
-            "-Xlinker".to_string(),
-            import_library.display().to_string(),
-        ]);
-    }
-    let mut command = Command::new(&tc.path);
-    command.current_dir(dir.path()).args(&args);
-    proc::run_captured(&mut command, timeout, false)
-        .ok()
-        .is_some_and(|cap| cap.status.is_some_and(|st| st.success()) && library.exists())
-}
-
 // ---------------------------------------------------------------------------
-// Runner process (server side)
-// ---------------------------------------------------------------------------
-
-/// Entry point of `c-shell` when started as a runner (`C_SHELL_RUNNER=1`).
-/// The platform transport keeps commands and replies separate from the step's
-/// stdout/stderr, which are bracketed by protocol markers.
-pub(crate) fn runner_main() -> std::process::ExitCode {
-    platform::runner_main()
-}
-
-fn serve(mut commands: impl BufRead, mut reply: impl Write) -> std::process::ExitCode {
-    let mut slots: Vec<*mut c_void> = vec![std::ptr::null_mut(); SLOT_CAP];
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match commands.read_line(&mut line) {
-            Ok(0) | Err(_) => return std::process::ExitCode::SUCCESS,
-            Ok(_) => {}
-        }
-        let mut parts = line.trim_end_matches('\n').splitn(4, '\t');
-        if parts.next() != Some("RUN") {
-            continue;
-        }
-        let (Some(path), Some(symbol)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        // The last slot carries a per-run argument (the `%timeit` loop count).
-        slots[SLOT_CAP - 1] = parts
-            .next()
-            .and_then(|arg| arg.parse::<usize>().ok())
-            .unwrap_or(0) as *mut c_void;
-        platform::write_output(1, M_NEW.as_bytes());
-        platform::write_output(2, M_NEW.as_bytes());
-        let status = unsafe { platform::call_step(path, symbol, slots.as_mut_ptr()) };
-        let _ = match status {
-            Ok(()) => writeln!(reply, "OK"),
-            Err(message) => writeln!(reply, "ERR {}", message.replace('\n', " ")),
-        };
-        let _ = reply.flush();
-        platform::write_output(1, M_DONE.as_bytes());
-        platform::write_output(2, M_DONE.as_bytes());
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Runner process (client side)
+// Long-lived `clang-repl` process transport
 // ---------------------------------------------------------------------------
 
 enum Msg {
     Out(Vec<u8>),
     Err(Vec<u8>),
-    Reply(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -173,17 +57,17 @@ enum End {
 struct RunResult {
     out: Vec<u8>,
     err: Vec<u8>,
-    reply: String,
     truncated: bool,
     end: End,
 }
 
-struct Runner {
+struct ReplProcess {
     child: Child,
-    commands: platform::Commands,
+    stdin: ChildStdin,
     #[cfg(windows)]
     job: crate::proc::windows::Job,
     rx: Receiver<Msg>,
+    next_sync: usize,
 }
 
 fn pump<R: Read + Send + 'static>(mut source: R, tx: Sender<Msg>, wrap: fn(Vec<u8>) -> Msg) {
@@ -202,15 +86,31 @@ fn pump<R: Read + Send + 'static>(mut source: R, tx: Sender<Msg>, wrap: fn(Vec<u
     });
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+/// Returns `true` when `haystack` contains `prefix` immediately terminated by
+/// `\n` or `\r\n`, ensuring the full sync sentinel line has been consumed from
+/// the pipe before `exec()` returns.
+fn contains_sync_line(haystack: &[u8], prefix: &[u8]) -> bool {
+    if prefix.is_empty() || haystack.len() <= prefix.len() {
+        return false;
+    }
+    haystack.windows(prefix.len()).enumerate().any(|(i, w)| {
+        if w != prefix {
+            return false;
+        }
+        let after = i + prefix.len();
+        matches!(haystack.get(after), Some(b'\n'))
+            || (matches!(haystack.get(after), Some(b'\r'))
+                && matches!(haystack.get(after + 1), Some(b'\n')))
+    })
 }
 
-/// Append `chunk`, keeping at most `MAX_CAPTURE_BYTES`, and report whether the
-/// done marker has now been seen. The marker is looked for across the seam.
+/// Append `chunk`, keeping at most `MAX_CAPTURE_BYTES`, and report whether a
+/// complete `marker` line (`marker + \n` or `marker + \r\n`) has been observed
+/// across chunk boundaries.
 fn absorb(
     buffer: &mut Vec<u8>,
     chunk: &[u8],
+    marker: &[u8],
     seen: &mut bool,
     truncated: &mut bool,
     tail: &mut Vec<u8>,
@@ -220,35 +120,142 @@ fn absorb(
     *truncated |= chunk.len() > left;
     if !*seen {
         tail.extend_from_slice(chunk);
-        *seen = contains(tail, M_DONE.as_bytes());
-        let keep = tail.len().saturating_sub(M_DONE.len() - 1);
+        *seen = contains_sync_line(tail, marker);
+        // Retain up to `marker.len() + 1` bytes so a split across `marker`,
+        // `\r`, and `\n` is still matched on the next chunk.
+        let keep = tail.len().saturating_sub(marker.len() + 1);
         tail.drain(..keep);
     }
 }
 
-impl Runner {
+fn strip_sync_tail(bytes: &[u8], marker: &[u8]) -> String {
+    let end = bytes
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .map(|pos| {
+            if pos > 0 && bytes[pos - 1] == b'\n' {
+                if pos > 1 && bytes[pos - 2] == b'\r' {
+                    pos - 2
+                } else {
+                    pos - 1
+                }
+            } else {
+                pos
+            }
+        })
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+impl ReplProcess {
     fn spawn(ev: &Evaluator) -> Result<Self> {
-        platform::spawn(&ev.tc, ev.timeout)
+        let prelude_path = ev.dir.path().join("prelude.h");
+        if !prelude_path.exists() {
+            std::fs::write(&prelude_path, codegen::resident_prelude(SLOT_CAP))
+                .context("cannot write clang-repl prelude")?;
+        }
+
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+            };
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        }
+
+        let mut command = Command::new(&ev.tc.path);
+        command
+            .args(ev.tc.clang_repl_args())
+            .env("LLVM_DISABLE_SYMBOLIZATION", "1")
+            .current_dir(ev.dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("cannot start clang-repl ({})", ev.tc.path.display()))?;
+        #[cfg(windows)]
+        let job = match proc::windows::Job::attach(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("cannot contain clang-repl process");
+            }
+        };
+        let stdin = child.stdin.take().expect("piped stdin");
+        let (tx, rx) = mpsc::channel();
+        pump(
+            child.stdout.take().expect("piped stdout"),
+            tx.clone(),
+            Msg::Out,
+        );
+        pump(child.stderr.take().expect("piped stderr"), tx, Msg::Err);
+
+        let mut repl = Self {
+            child,
+            stdin,
+            #[cfg(windows)]
+            job,
+            rx,
+            next_sync: 1,
+        };
+
+        // Load headers, runtime helpers, slot table, `cs_sync`, and signal reset once.
+        let init_cmd = include_directive(&prelude_path);
+        let init_timeout = ev.timeout.max(Duration::from_secs(15));
+        let init = repl.exec(&init_cmd, init_timeout);
+        if !matches!(init.end, End::Done) {
+            bail!("clang-repl failed while loading prelude: {:?}", init.end);
+        }
+        let err = String::from_utf8_lossy(&init.err);
+        if err.contains("error:") {
+            bail!("clang-repl failed while loading prelude:\n{}", err.trim());
+        }
+        Ok(repl)
     }
 
     fn kill(&mut self) {
-        platform::kill(self);
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(self.child.id() as i32, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+        let _ = self.child.wait();
     }
 
-    fn run(&mut self, library: &Path, symbol: &str, arg: u64, timeout: Duration) -> RunResult {
+    fn exec(&mut self, commands: &str, timeout: Duration) -> RunResult {
         proc::install_interrupt_handler();
+        let sync_id = self.next_sync;
+        self.next_sync += 1;
+        let marker = format!("{M_SYNC}{sync_id}");
+        let marker_bytes = marker.as_bytes();
         let mut result = RunResult {
             out: Vec::new(),
             err: Vec::new(),
-            reply: String::new(),
             truncated: false,
             end: End::Done,
         };
-        let command = format!("RUN\t{}\t{symbol}\t{arg}\n", library.display());
-        if self.commands.write_all(command.as_bytes()).is_err() {
+
+        let payload = format!("{commands}\ncs_sync({sync_id});\n");
+        if self.stdin.write_all(payload.as_bytes()).is_err() || self.stdin.flush().is_err() {
             result.end = End::Exited(self.child.wait().ok());
             return result;
         }
+
         let (mut out_done, mut err_done) = (false, false);
         let (mut out_tail, mut err_tail) = (Vec::new(), Vec::new());
         let start = Instant::now();
@@ -267,6 +274,7 @@ impl Runner {
                 Ok(Msg::Out(chunk)) => absorb(
                     &mut result.out,
                     &chunk,
+                    marker_bytes,
                     &mut out_done,
                     &mut result.truncated,
                     &mut out_tail,
@@ -274,14 +282,14 @@ impl Runner {
                 Ok(Msg::Err(chunk)) => absorb(
                     &mut result.err,
                     &chunk,
+                    marker_bytes,
                     &mut err_done,
                     &mut result.truncated,
                     &mut err_tail,
                 ),
-                Ok(Msg::Reply(chunk)) => result.reply.push_str(&String::from_utf8_lossy(&chunk)),
                 Err(RecvTimeoutError::Timeout) => {
                     if let Ok(Some(status)) = self.child.try_wait() {
-                        self.drain(&mut result);
+                        self.drain(&mut result, marker_bytes);
                         result.end = End::Exited(Some(status));
                         return result;
                     }
@@ -291,14 +299,13 @@ impl Runner {
                     return result;
                 }
             }
-            if out_done && err_done && result.reply.contains('\n') {
+            if out_done && err_done {
                 return result;
             }
         }
     }
 
-    /// Collect whatever a dead runner had already written.
-    fn drain(&mut self, result: &mut RunResult) {
+    fn drain(&mut self, result: &mut RunResult, marker: &[u8]) {
         let mut done = false;
         let mut tail = Vec::new();
         while let Ok(message) = self.rx.recv_timeout(Duration::from_millis(50)) {
@@ -306,6 +313,7 @@ impl Runner {
                 Msg::Out(chunk) => absorb(
                     &mut result.out,
                     &chunk,
+                    marker,
                     &mut done,
                     &mut result.truncated,
                     &mut tail,
@@ -313,24 +321,24 @@ impl Runner {
                 Msg::Err(chunk) => absorb(
                     &mut result.err,
                     &chunk,
+                    marker,
                     &mut done,
                     &mut result.truncated,
                     &mut tail,
                 ),
-                Msg::Reply(chunk) => result.reply.push_str(&String::from_utf8_lossy(&chunk)),
             }
         }
     }
 }
 
-impl Drop for Runner {
+impl Drop for ReplProcess {
     fn drop(&mut self) {
         self.kill();
     }
 }
 
 // ---------------------------------------------------------------------------
-// Session state and step generation
+// Session state and incremental step generation
 // ---------------------------------------------------------------------------
 
 struct Var {
@@ -344,19 +352,21 @@ struct Func {
     name: String,
     symbol: String,
     proto: String,
-    /// Import library for the DLL that owns this function version.
-    #[cfg(windows)]
-    import_library: PathBuf,
 }
 
-struct Library {
+#[derive(Clone)]
+struct JournalEntry {
     path: PathBuf,
-    symbol: String,
+    /// Item indices that produced this entry (only populated for pure
+    /// file-scope entries that allocate no variable slots or functions).
+    item_ids: Vec<usize>,
+    /// True when this entry is an aggregate-printer refresh file.
+    aggregate_printer: bool,
 }
 
-struct Compiled {
-    library: Library,
-    warnings: String,
+struct TrackedItem {
+    id: usize,
+    item: FileItem,
 }
 
 enum Wrapper {
@@ -373,7 +383,6 @@ enum Body<'a> {
         before: &'a str,
         input: &'a str,
         after: &'a str,
-        bits: bool,
     },
     Vars(&'a [VarDecl]),
     Stmt(&'a str),
@@ -384,24 +393,28 @@ struct Assembled {
     src: String,
     new_start_line: usize,
     new_line_count: usize,
-    ranges: Vec<(usize, usize)>,
     wrapped: bool,
     bindings: Vec<(String, String)>,
-    #[cfg(windows)]
-    exports: Vec<String>,
-    #[cfg(windows)]
-    imports: Vec<PathBuf>,
+    /// Preprocessor cleanup sent to `clang-repl` if this step fails Sema, since
+    /// `#define` directives take effect before Sema rolls back declarations.
+    macro_rollback: String,
 }
 
 #[derive(Default)]
 pub struct Resident {
-    runner: Option<Runner>,
-    items: Vec<FileItem>,
+    repl: Option<ReplProcess>,
+    items: Vec<TrackedItem>,
     vars: Vec<Var>,
+    /// `(declspec, declarator)` of every variable ever allocated in a slot,
+    /// including shadowed bindings whose storage may still be referenced via
+    /// live pointers. Keeps their types pinned against unsafe redefinition.
+    historical_var_decls: Vec<(String, String)>,
     funcs: Vec<Func>,
     next_slot: usize,
     next_step: usize,
-    journal: Vec<Library>,
+    next_item_id: usize,
+    agg_generation: usize,
+    journal: Vec<JournalEntry>,
     /// `%time` is running: wrap the input in the single-input timer.
     timed: bool,
 }
@@ -412,7 +425,8 @@ fn line_of(src: &str) -> usize {
 
 /// Replacements and additions a successful step makes to the session.
 struct Delta {
-    remove_items: Vec<usize>,
+    remove_item_ids: Vec<usize>,
+    replaces_type: bool,
     items: Vec<FileItem>,
     funcs: Vec<(FuncDef, String)>,
     vars: Vec<VarDecl>,
@@ -421,64 +435,113 @@ struct Delta {
 
 struct StepRun {
     outcome: Outcome,
-    library: Library,
+    path: PathBuf,
     dims: Vec<(usize, usize)>,
 }
 
 type Attempt = std::result::Result<StepRun, String>;
 
 impl Resident {
+    pub fn new() -> Result<Self> {
+        // The `clang-repl` child process starts lazily on the first step.
+        Ok(Self::default())
+    }
+
     pub fn reset(&mut self) {
-        self.runner = None;
+        self.repl = None;
         self.items.clear();
         self.vars.clear();
+        self.historical_var_decls.clear();
         self.funcs.clear();
         self.journal.clear();
         self.next_slot = 0;
+        self.agg_generation = 0;
     }
 
-    fn type_in_use(&self, tag: &str, skip: usize) -> bool {
+    /// Restart `clang-repl` after a `%std` change and replay the committed
+    /// journal under the new standard. Returns `true` when existing state
+    /// survived; returns `false` (after resetting) if the new standard rejected
+    /// a retained step.
+    pub fn restart_for_std(&mut self, ev: &Evaluator) -> bool {
+        self.repl = None;
+        if self.journal.is_empty() {
+            return true;
+        }
+        let Ok(mut repl) = ReplProcess::spawn(ev) else {
+            self.reset();
+            return false;
+        };
+        if !self.replay_into(&mut repl, &self.journal, ev.timeout) {
+            self.reset();
+            return false;
+        }
+        self.repl = Some(repl);
+        true
+    }
+
+    fn user_macro_directives(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter(|entry| entry.item.kind == ItemKind::Preproc)
+            .map(|entry| entry.item.text.as_str())
+            .collect()
+    }
+
+    fn type_in_use(&self, tag: &str, skip_id: usize) -> bool {
         let name = tag.rsplit(' ').next().unwrap_or(tag);
         let mentions = |text: &str| lex::identifiers(text).iter().any(|id| id == name);
         self.vars
             .iter()
             .any(|v| mentions(&v.decl.declspec) || mentions(&v.decl.declarator))
+            || self
+                .historical_var_decls
+                .iter()
+                .any(|(declspec, declarator)| mentions(declspec) || mentions(declarator))
             || self.funcs.iter().any(|f| mentions(&f.proto))
             || self
                 .items
                 .iter()
-                .enumerate()
-                .any(|(index, item)| index != skip && mentions(&item.text))
+                .any(|entry| entry.id != skip_id && mentions(&entry.item.text))
     }
 
     /// Old items a new item replaces, or the type name that is still in use.
-    fn replaced_items(&self, new_items: &[FileItem]) -> std::result::Result<Vec<usize>, String> {
+    /// Returns `(removed_item_ids, replaces_type)`.
+    fn replaced_items(
+        &self,
+        new_items: &[FileItem],
+    ) -> std::result::Result<(Vec<usize>, bool), String> {
         let mut remove = Vec::new();
+        let mut replaces_type = false;
         for item in new_items {
-            for (index, old) in self.items.iter().enumerate() {
+            for tracked in &self.items {
                 let types: Vec<&String> = item
                     .types
                     .iter()
-                    .filter(|t| old.types.contains(t))
+                    .filter(|t| tracked.item.types.contains(t))
                     .collect();
-                let macros = item.defines.iter().any(|d| old.defines.contains(d));
+                let macros = item
+                    .defines
+                    .iter()
+                    .any(|d| tracked.item.defines.contains(d));
                 if types.is_empty() && !macros {
                     continue;
                 }
                 if let Some(tag) = types.first()
-                    && self.type_in_use(tag, index)
+                    && self.type_in_use(tag, tracked.id)
                 {
                     return Err((*tag).clone());
                 }
-                remove.push(index);
+                if !types.is_empty() {
+                    replaces_type = true;
+                }
+                remove.push(tracked.id);
             }
         }
         remove.sort_unstable();
         remove.dedup();
-        Ok(remove)
+        Ok((remove, replaces_type))
     }
 
-    /// Stop the single-input timer and report it, when `%time` is active.
     fn timer_end(&self) -> String {
         if self.timed {
             "    cs_time_once_stop();\n    printf(\"%s%llu\\n\", CS_M_TIME, (unsigned long long)cs_time_once_elapsed_ns);\n".to_string()
@@ -487,96 +550,138 @@ impl Resident {
         }
     }
 
-    fn assemble(&self, step: usize, delta: &Delta, body: &Body, redefined: &[&str]) -> Assembled {
-        let bits = matches!(body, Body::Wrapped { bits: true, .. });
-        let mut src = codegen::prelude(bits, self.timed);
-        let mut ranges = Vec::new();
-        let mut new_start_line = 1;
-        let mut new_line_count = 1;
+    fn assemble(&self, step: usize, delta: &Delta, body: &Body) -> Assembled {
+        let mut src = String::new();
+        let mut new_start_line = 1usize;
+        let mut new_line_count = 1usize;
         let mut bindings = Vec::new();
-        let kept = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !delta.remove_items.contains(index))
-            .map(|(_, item)| item);
-        for item in kept {
-            ranges.push((line_of(&src), item.text.lines().count().max(1)));
-            src.push_str(&item.text);
-            src.push('\n');
-        }
+        let mut macro_rollback = String::new();
+        let macro_directives = self.user_macro_directives();
+        let bind_all_vars = bindings::has_opaque_user_macros(&macro_directives);
+
+        // Pre-expand user macros in the step body so we only emit local slot
+        // pointers for live variables this step can actually reference.
+        let expanded_body_text: Option<String> = match body {
+            Body::Empty => None,
+            Body::Wrapped { input, .. } | Body::Stmt(input) | Body::Expr(input, _) => {
+                Some(bindings::expand_user_macros(input, &macro_directives))
+            }
+            Body::Vars(vars) => {
+                let mut combined = String::new();
+                for var in *vars {
+                    combined.push_str(&bindings::expand_user_macros(
+                        &var.storage_pointer_decl("_"),
+                        &macro_directives,
+                    ));
+                    combined.push('\n');
+                    if var.initializer().is_some() {
+                        combined.push_str(&bindings::expand_user_macros(
+                            &var.init_decl("_"),
+                            &macro_directives,
+                        ));
+                        combined.push('\n');
+                    }
+                }
+                Some(combined)
+            }
+        };
+        let referenced: std::collections::HashSet<String> = if bind_all_vars {
+            std::collections::HashSet::new()
+        } else {
+            expanded_body_text
+                .as_deref()
+                .map(|text| lex::identifiers(text).into_iter().collect())
+                .unwrap_or_default()
+        };
+
         for item in &delta.items {
+            // Undefine replaced macros cleanly to avoid -Wmacro-redefined warnings.
+            for name in &item.defines {
+                if let Some(prev) = self
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|t| t.item.defines.contains(name))
+                {
+                    src.push_str(&format!("#undef {name}\n"));
+                    macro_rollback.push_str(&format!("#undef {name}\n{}\n", prev.item.text));
+                } else {
+                    macro_rollback.push_str(&format!("#undef {name}\n"));
+                }
+            }
             new_start_line = line_of(&src);
             new_line_count = item.text.lines().count().max(1);
             src.push_str(&item.text);
             src.push('\n');
         }
-        for func in self
-            .funcs
-            .iter()
-            .filter(|f| !redefined.contains(&f.name.as_str()))
-        {
-            #[cfg(unix)]
-            src.push_str(&format!(
-                "#define {} {}\n{};\n",
-                func.name, func.symbol, func.proto
-            ));
-            #[cfg(windows)]
-            src.push_str(&format!(
-                "#define {} {}\n__declspec(dllimport) {};\n",
-                func.name, func.symbol, func.proto
-            ));
-        }
+
         for (func, symbol) in &delta.funcs {
-            src.push_str(&format!("#define {} {symbol}\n", func.name));
+            if let Some(prev) = self.funcs.iter().find(|f| f.name == func.name) {
+                src.push_str(&format!(
+                    "#undef {}\n#define {} {symbol}\n",
+                    func.name, func.name
+                ));
+                macro_rollback.push_str(&format!(
+                    "#undef {}\n#define {} {}\n",
+                    func.name, func.name, prev.symbol
+                ));
+            } else {
+                src.push_str(&format!("#define {} {symbol}\n", func.name));
+                macro_rollback.push_str(&format!("#undef {}\n", func.name));
+            }
             new_start_line = line_of(&src);
             new_line_count = func.text.lines().count().max(1);
             src.push_str(&func.text);
             src.push('\n');
         }
-        let printers = codegen::build_aggregate_printers(&src);
-        src.push_str(&printers);
-        #[cfg(windows)]
+
+        let fn_name = format!("cs_step_{step}");
         src.push_str(&format!(
-            "\nvoid cs_flush_{step}(void) {{ (fflush)(NULL); }}\n"
+            "\n__attribute__((constructor)) static void {fn_name}(void)\n{{\n"
         ));
-        src.push_str(&format!("\nvoid cs_step_{step}(void **cs_slot)\n{{\n"));
-        for var in &self.vars {
-            let pointer = format!("cs_p{}", var.slot);
-            src.push_str(&format!(
-                "    {} = cs_slot[{}];\n",
-                var.decl.pointer_decl(&pointer, var.dim),
-                var.slot,
-            ));
-            bindings.push((pointer, var.decl.name.clone()));
+        src.push_str("    CS_MARK(CS_M_NEW);\n");
+
+        let needs_vars = !matches!(body, Body::Empty);
+        if needs_vars {
+            for var in &self.vars {
+                if !bind_all_vars && !referenced.contains(&var.decl.name) {
+                    continue;
+                }
+                let pointer = format!("cs_p{}", var.slot);
+                src.push_str(&format!(
+                    "    {} = cs_slot[{}];\n",
+                    var.decl.pointer_decl(&pointer, var.dim),
+                    var.slot,
+                ));
+                bindings.push((pointer, var.decl.name.clone()));
+            }
         }
+
         let mut wrapped = false;
         match body {
             Body::Empty => {}
-            Body::Wrapped {
-                before,
-                input,
-                after,
-                ..
-            } => {
+            Body::Wrapped { before, after, .. } => {
+                let expanded = expanded_body_text.as_deref().unwrap_or("");
                 src.push_str(before);
                 new_start_line = line_of(&src);
-                new_line_count = input.lines().count().max(1);
-                src.push_str(input);
+                new_line_count = expanded.lines().count().max(1);
+                src.push_str(expanded);
                 src.push_str(after);
                 wrapped = true;
             }
-            Body::Stmt(input) => {
+            Body::Stmt(_) => {
+                let expanded = expanded_body_text.as_deref().unwrap_or("");
                 if self.timed {
                     src.push_str("    cs_time_once_begin();\n");
                 }
                 new_start_line = line_of(&src);
-                new_line_count = input.lines().count().max(1);
-                src.push_str(input);
+                new_line_count = expanded.lines().count().max(1);
+                src.push_str(expanded);
                 src.push('\n');
                 src.push_str(&self.timer_end());
             }
-            Body::Expr(input, wrapper) => {
+            Body::Expr(_, wrapper) => {
+                let expanded = expanded_body_text.as_deref().unwrap_or("");
                 let open = match wrapper {
                     Wrapper::Print => "CS_PRINT".to_string(),
                     Wrapper::Lvalue => "CS_PRINT_LVALUE".to_string(),
@@ -588,8 +693,8 @@ impl Resident {
                 }
                 src.push_str(&format!("    {open}((\n"));
                 new_start_line = line_of(&src);
-                new_line_count = input.lines().count().max(1);
-                src.push_str(input);
+                new_line_count = expanded.lines().count().max(1);
+                src.push_str(expanded);
                 src.push_str("\n    ));\n");
                 src.push_str(&self.timer_end());
                 wrapped = true;
@@ -602,18 +707,22 @@ impl Resident {
                 for (offset, var) in vars.iter().enumerate() {
                     let slot = delta.first_slot + offset;
                     let pointer = format!("cs_p{slot}");
+                    let storage_decl = bindings::expand_user_macros(
+                        &var.storage_pointer_decl(&pointer),
+                        &macro_directives,
+                    );
                     // Allocate before evaluating the initializer: references
                     // to this object (including &self) must use its final address.
                     src.push_str(&format!(
-                        "    {};\n    cs_slot[{slot}] = malloc(sizeof(*{pointer}));\n    if (!cs_slot[{slot}]) abort();\n    {pointer} = cs_slot[{slot}];\n",
-                        var.storage_pointer_decl(&pointer)
+                        "    {storage_decl};\n    cs_slot[{slot}] = malloc(sizeof(*{pointer}));\n    if (!cs_slot[{slot}]) abort();\n    {pointer} = cs_slot[{slot}];\n",
                     ));
                     bindings.push((pointer.clone(), var.name.clone()));
                     if var.initializer().is_some() {
                         let init = format!("cs_init{slot}");
+                        let init_decl =
+                            bindings::expand_user_macros(&var.init_decl(&init), &macro_directives);
                         src.push_str(&format!(
-                            "    {};\n    memcpy((void *){pointer}, &{init}, sizeof({init}));\n",
-                            var.init_decl(&init)
+                            "    {init_decl};\n    memcpy((void *){pointer}, &{init}, sizeof({init}));\n",
                         ));
                     } else {
                         src.push_str(&format!(
@@ -630,257 +739,251 @@ impl Resident {
                 src.push_str(&self.timer_end());
             }
         }
+        src.push_str("    CS_MARK(CS_M_DONE);\n");
         src.push_str("}\n");
+
+        let src = bindings::rewrite(&src, &fn_name, &bindings);
         Assembled {
             src,
             new_start_line,
             new_line_count,
-            ranges,
             wrapped,
             bindings,
-            #[cfg(windows)]
-            exports: delta
-                .funcs
-                .iter()
-                .map(|(_, symbol)| symbol.clone())
-                .collect(),
-            #[cfg(windows)]
-            imports: self
-                .funcs
-                .iter()
-                .filter(|func| !redefined.contains(&func.name.as_str()))
-                .map(|func| func.import_library.clone())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect(),
+            macro_rollback,
         }
     }
 
-    fn compile(
+    fn ensure_repl(&mut self, ev: &Evaluator) -> Result<&mut ReplProcess> {
+        if self.repl.is_none() {
+            self.repl = Some(ReplProcess::spawn(ev)?);
+        }
+        Ok(self.repl.as_mut().expect("repl was just created"))
+    }
+
+    fn replay_into(
         &self,
-        ev: &Evaluator,
-        step: usize,
-        assembled: &Assembled,
-    ) -> std::result::Result<(PathBuf, String), String> {
-        if proc::interrupted() {
-            return Err(i18n::text("program-interrupted"));
-        }
-        let source = ev.dir.path().join(format!("step_{step}.c"));
-        let preprocessed = ev.dir.path().join(format!("step_{step}.i"));
-        let library = ev.dir.path().join(format!("step_{step}.{LIB_EXT}"));
-        if let Err(error) = std::fs::write(&source, &assembled.src) {
-            return Err(i18n::text_with(
-                "temp-source-write-error",
-                &[("error", error.to_string())],
-            ));
-        }
-        // Bind after the real preprocessor has expanded user/header macros.
-        // Preserve line directives so compiler diagnostics still map to input.
-        let mut pp_args = ev.tc.compile_args(&source, &preprocessed);
-        pp_args.retain(|arg| arg != "-lm");
-        pp_args.insert(0, "-E".to_string());
-        #[cfg(unix)]
-        pp_args.insert(0, "-fPIC".to_string());
-        let mut command = Command::new(&ev.tc.path);
-        command.current_dir(ev.dir.path()).args(&pp_args);
-        let pp = proc::run_captured(&mut command, ev.timeout, false).map_err(|error| {
-            i18n::text_with("compiler-run-error", &[("error", error.to_string())])
-        })?;
-        let pp_diagnostics = String::from_utf8_lossy(&pp.stderr).into_owned();
-        let path = source.display().to_string();
-        let remap = |text: &str| {
-            let text = errmap::remap(
-                text,
-                &path,
-                &assembled.src,
-                assembled.new_start_line,
-                assembled.new_line_count,
-                &assembled.ranges,
-                assembled.wrapped,
-            );
-            // Pointer and initializer temporaries are implementation details.
-            let aliases: std::collections::HashMap<_, _> = assembled
-                .bindings
-                .iter()
-                .flat_map(|(pointer, name)| {
-                    [
-                        (pointer.clone(), name.as_str()),
-                        (pointer.replacen("cs_p", "cs_init", 1), name.as_str()),
-                    ]
-                })
-                .collect();
-            text.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_')
-                .map(|part| {
-                    let end = part
-                        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
-                        .len();
-                    let (word, punctuation) = part.split_at(end);
-                    format!(
-                        "{}{punctuation}",
-                        aliases.get(word).copied().unwrap_or(word)
-                    )
-                })
-                .collect::<String>()
-        };
-        if pp.interrupted {
-            return Err(i18n::text("program-interrupted"));
-        }
-        match pp.status {
-            Some(status) if status.success() => {}
-            Some(_) => return Err(demangle(&remap(&pp_diagnostics))),
-            None => {
-                return Err(i18n::text_with(
-                    "compiler-timeout",
-                    &[("seconds", ev.timeout.as_secs().to_string())],
-                ));
+        repl: &mut ReplProcess,
+        entries: &[JournalEntry],
+        timeout: Duration,
+    ) -> bool {
+        for entry in entries {
+            let cmd = include_directive(&entry.path);
+            let res = repl.exec(&cmd, timeout);
+            if !matches!(res.end, End::Done) {
+                return false;
+            }
+            if !entry.aggregate_printer {
+                let out = String::from_utf8_lossy(&res.out);
+                if !out.contains(M_NEW) {
+                    return false;
+                }
+            } else {
+                let err = String::from_utf8_lossy(&res.err);
+                if err.contains("error:") {
+                    return false;
+                }
             }
         }
-        let prepared = std::fs::read_to_string(&preprocessed).and_then(|src| {
-            std::fs::write(
-                &preprocessed,
-                bindings::rewrite(&src, step, &assembled.bindings),
-            )
-        });
-        prepared.map_err(|error| {
-            i18n::text_with("temp-source-write-error", &[("error", error.to_string())])
-        })?;
-        let mut args = ev.tc.compile_args(&preprocessed, &library);
-        let language = args
-            .iter()
-            .position(|arg| arg == "-x")
-            .expect("language flag");
-        args[language + 1] = "cpp-output".to_string();
-        args.splice(0..0, SHARED_FLAGS.iter().map(|flag| flag.to_string()));
-        #[cfg(windows)]
-        {
-            // `compile_args` selects C with `-x c`; reset it before adding
-            // the definition file and import archives as linker inputs.
-            let definition = ev.dir.path().join(format!("step_{step}.def"));
-            let import_library = library.with_extension("dll.a");
-            let mut exports = format!("EXPORTS\n    cs_step_{step}\n    cs_flush_{step}\n");
-            for symbol in &assembled.exports {
-                exports.push_str(&format!("    {symbol}\n"));
-            }
-            std::fs::write(&definition, exports).map_err(|error| {
-                i18n::text_with("temp-source-write-error", &[("error", error.to_string())])
-            })?;
-            args.extend([
-                "-x".to_string(),
-                "none".to_string(),
-                definition.display().to_string(),
-                "-Xlinker".to_string(),
-                "--out-implib".to_string(),
-                "-Xlinker".to_string(),
-                import_library.display().to_string(),
-            ]);
-            args.extend(
-                assembled
-                    .imports
-                    .iter()
-                    .map(|path| path.display().to_string()),
-            );
-        }
-        let mut command = Command::new(&ev.tc.path);
-        command.current_dir(ev.dir.path()).args(&args);
-        let captured = proc::run_captured(&mut command, ev.timeout, false).map_err(|error| {
-            i18n::text_with("compiler-run-error", &[("error", error.to_string())])
-        })?;
-        let mut diagnostics = pp_diagnostics;
-        diagnostics.push_str(&String::from_utf8_lossy(&captured.stderr));
-        diagnostics.push_str(&String::from_utf8_lossy(&captured.stdout));
-        if captured.interrupted {
-            return Err(i18n::text("program-interrupted"));
-        }
-        match captured.status {
-            Some(status) if status.success() => {
-                Ok((library, demangle(&errmap::only_new(&remap(&diagnostics)))))
-            }
-            Some(_) => Err(demangle(&errmap::drop_stale_warnings(&remap(&diagnostics)))),
-            None => Err(i18n::text_with(
-                "compiler-timeout",
-                &[("seconds", ev.timeout.as_secs().to_string())],
-            )),
-        }
+        true
     }
 
-    fn ensure_runner(&mut self, ev: &Evaluator) -> Result<&mut Runner> {
-        if self.runner.is_none() {
-            self.runner = Some(Runner::spawn(ev)?);
-        }
-        Ok(self.runner.as_mut().expect("runner was just created"))
-    }
-
-    /// Restart the runner and silently replay every journaled step. Side
-    /// effects of those steps repeat; this is recovery, not the normal path.
+    /// Restart `clang-repl` and silently replay every journaled step.
     fn recover(&mut self, ev: &Evaluator) {
-        self.runner = None;
-        let Ok(mut runner) = Runner::spawn(ev) else {
+        self.repl = None;
+        let Ok(mut repl) = ReplProcess::spawn(ev) else {
             self.reset();
             return;
         };
-        for library in &self.journal {
-            let result = runner.run(&library.path, &library.symbol, 0, ev.timeout);
-            if !matches!(result.end, End::Done) || !result.reply.starts_with("OK") {
-                self.runner = None;
-                self.reset();
-                return;
+        if !self.replay_into(&mut repl, &self.journal, ev.timeout) {
+            self.reset();
+            return;
+        }
+        self.repl = Some(repl);
+    }
+
+    /// Refresh incremental aggregate printers after new `struct`/`union`/`typedef`
+    /// items are committed.
+    fn refresh_aggregate_printers(&mut self, ev: &Evaluator) -> Result<()> {
+        let mut type_source = String::new();
+        for tracked in &self.items {
+            if tracked.item.kind == ItemKind::Type {
+                type_source.push_str(&tracked.item.text);
+                type_source.push('\n');
             }
         }
-        self.runner = Some(runner);
+        self.agg_generation += 1;
+        let gen_id = self.agg_generation;
+        let printers = codegen::build_resident_aggregate_printers(&type_source, gen_id);
+        if printers.is_empty() {
+            return Ok(());
+        }
+        let path = ev.dir.path().join(format!("agg_{gen_id}.h"));
+        std::fs::write(&path, printers).context("cannot write aggregate printers")?;
+        let cmd = include_directive(&path);
+        let timeout = ev.timeout;
+        let res = self.ensure_repl(ev)?.exec(&cmd, timeout);
+        if matches!(res.end, End::Done) && !String::from_utf8_lossy(&res.err).contains("error:") {
+            self.journal.retain(|entry| !entry.aggregate_printer);
+            self.journal.push(JournalEntry {
+                path,
+                item_ids: Vec::new(),
+                aggregate_printer: true,
+            });
+        }
+        Ok(())
     }
 
-    /// Assemble and compile one step into a shared library.
-    fn compile_step(
-        &mut self,
+    fn remap_diagnostics(
+        raw_err: &str,
         ev: &Evaluator,
-        delta: &Delta,
-        body: &Body,
-    ) -> std::result::Result<Compiled, String> {
-        let redefined: Vec<&str> = delta.funcs.iter().map(|(f, _)| f.name.as_str()).collect();
+        source_path: &Path,
+        assembled: &Assembled,
+    ) -> String {
+        let cleaned = clean_clang_repl_diagnostics(raw_err, ev.dir.path(), source_path);
+        let path_str = source_path.display().to_string();
+        let remapped = errmap::remap(
+            &cleaned,
+            &path_str,
+            &assembled.src,
+            assembled.new_start_line,
+            assembled.new_line_count,
+            &[],
+            assembled.wrapped,
+        );
+        let aliases: std::collections::HashMap<_, _> = assembled
+            .bindings
+            .iter()
+            .flat_map(|(pointer, name)| {
+                [
+                    (pointer.clone(), name.as_str()),
+                    (pointer.replacen("cs_p", "cs_init", 1), name.as_str()),
+                ]
+            })
+            .collect();
+        let renamed = remapped
+            .split_inclusive(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(|part| {
+                let end = part
+                    .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                    .len();
+                let (word, punctuation) = part.split_at(end);
+                format!(
+                    "{}{punctuation}",
+                    aliases.get(word).copied().unwrap_or(word)
+                )
+            })
+            .collect::<String>();
+        demangle(&renamed)
+    }
+
+    /// Execute one assembled step inside `clang-repl`.
+    fn step(&mut self, ev: &Evaluator, delta: &Delta, body: &Body, slot: Slot) -> Result<Attempt> {
+        if proc::interrupted() {
+            return Ok(Err(i18n::text("program-interrupted")));
+        }
+
+        // Replacing an unused type requires restarting `clang-repl` without the
+        // old type definition because C forbids redefining a tag in the same TU.
+        let saved_journal = if delta.replaces_type && !delta.remove_item_ids.is_empty() {
+            let backup = self.journal.clone();
+            let filtered: Vec<JournalEntry> = self
+                .journal
+                .iter()
+                .filter(|entry| {
+                    let replaced_entry = !entry.item_ids.is_empty()
+                        && entry
+                            .item_ids
+                            .iter()
+                            .all(|id| delta.remove_item_ids.contains(id));
+                    !entry.aggregate_printer && !replaced_entry
+                })
+                .cloned()
+                .collect();
+            self.repl = None;
+            let mut fresh = ReplProcess::spawn(ev)?;
+            if !self.replay_into(&mut fresh, &filtered, ev.timeout) {
+                self.journal = backup;
+                self.recover(ev);
+                return Ok(Err(i18n::text_with(
+                    "resident-runner-error",
+                    &[(
+                        "error",
+                        "failed to restart clang-repl for type replacement".to_string(),
+                    )],
+                )));
+            }
+            self.repl = Some(fresh);
+            Some((backup, filtered))
+        } else {
+            None
+        };
+
         let number = self.next_step;
         self.next_step += 1;
-        let assembled = self.assemble(number, delta, body, &redefined);
-        let (path, warnings) = self.compile(ev, number, &assembled)?;
-        Ok(Compiled {
-            library: Library {
-                path,
-                symbol: format!("cs_step_{number}"),
-            },
-            warnings,
-        })
-    }
-
-    /// Compile one step, run it in the runner, and report the raw result.
-    fn step(&mut self, ev: &Evaluator, delta: &Delta, body: &Body, slot: Slot) -> Result<Attempt> {
-        match self.compile_step(ev, delta, body) {
-            Ok(compiled) => Ok(Ok(self.execute(ev, compiled, slot, 0)?)),
-            Err(diagnostics) => Ok(Err(diagnostics)),
+        let assembled = self.assemble(number, delta, body);
+        let source_path = ev.dir.path().join(format!("step_{number}.c"));
+        if let Err(error) = std::fs::write(&source_path, &assembled.src) {
+            if let Some((backup, _)) = saved_journal {
+                self.journal = backup;
+                self.recover(ev);
+            }
+            return Ok(Err(i18n::text_with(
+                "temp-source-write-error",
+                &[("error", error.to_string())],
+            )));
         }
-    }
 
-    /// Run an already compiled step. `arg` reaches it through the reserved
-    /// last slot; the same library may be run repeatedly (`%timeit`).
-    fn execute(
-        &mut self,
-        ev: &Evaluator,
-        compiled: Compiled,
-        slot: Slot,
-        arg: u64,
-    ) -> Result<StepRun> {
-        let Compiled { library, warnings } = compiled;
+        let cmd = include_directive(&source_path);
         let started = Instant::now();
         let timeout = ev.timeout;
-        let result = self
-            .ensure_runner(ev)?
-            .run(&library.path, &library.symbol, arg, timeout);
+        let sync_id_used = self.ensure_repl(ev)?.next_sync;
+        let result = self.ensure_repl(ev)?.exec(&cmd, timeout);
         let duration = started.elapsed();
 
-        let out = String::from_utf8_lossy(&result.out).into_owned();
-        let err = String::from_utf8_lossy(&result.err).into_owned();
-        let out_parts = split_new(&out, true);
-        let err_parts = split_new(&err, false);
+        let sync_marker = format!("{M_SYNC}{sync_id_used}");
+        let out_str = strip_sync_tail(&result.out, sync_marker.as_bytes());
+        let err_str = strip_sync_tail(&result.err, sync_marker.as_bytes());
+
+        // Distinguish compile failure (constructor never emitted M_NEW) from
+        // runtime execution (M_NEW seen before exit/completion/truncation).
+        let executed = out_str.contains(M_NEW) || err_str.contains(M_NEW);
+        if matches!(result.end, End::Done) && !executed {
+            if let Some((backup, _)) = saved_journal {
+                self.journal = backup;
+                self.recover(ev);
+            } else if !assembled.macro_rollback.is_empty() {
+                let rollback_path = ev.dir.path().join(format!("rollback_{number}.h"));
+                if std::fs::write(&rollback_path, &assembled.macro_rollback).is_ok() {
+                    let rollback_cmd = include_directive(&rollback_path);
+                    let _ = self.ensure_repl(ev)?.exec(&rollback_cmd, timeout);
+                } else {
+                    self.recover(ev);
+                }
+            }
+            let diag = Self::remap_diagnostics(&err_str, ev, &source_path, &assembled);
+            return Ok(Err(errmap::drop_stale_warnings(&diag)));
+        }
+
+        let (raw_warnings, runtime_err_slice) = match err_str.find(M_NEW) {
+            Some(pos) => (&err_str[..pos], &err_str[pos..]),
+            None => (err_str.as_str(), ""),
+        };
+        let warnings = if raw_warnings.trim().is_empty() {
+            String::new()
+        } else {
+            errmap::only_new(&Self::remap_diagnostics(
+                raw_warnings,
+                ev,
+                &source_path,
+                &assembled,
+            ))
+        };
+
+        let out_parts = split_new(&out_str, true);
+        let err_parts = split_new(runtime_err_slice, false);
         let (output, dims) = take_dims(&out_parts.output);
         let timed_duration = out_parts.time_ns.map(Duration::from_nanos);
+
         let abnormal = match &result.end {
             End::Interrupted => Some(i18n::text("program-interrupted")),
             End::Timeout => Some(i18n::text_with(
@@ -891,13 +994,6 @@ impl Resident {
                 .as_ref()
                 .and_then(describe_abnormal)
                 .or_else(|| Some(i18n::text("program-exited-early"))),
-            End::Done if result.reply.starts_with("ERR") => Some(i18n::text_with(
-                "resident-runner-error",
-                &[(
-                    "error",
-                    result.reply.trim_start_matches("ERR").trim().to_string(),
-                )],
-            )),
             End::Done if result.truncated => Some(i18n::text_with(
                 "program-output-truncated",
                 &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
@@ -905,8 +1001,14 @@ impl Resident {
             End::Done => None,
         };
         if abnormal.is_some() {
+            if let Some((backup, _)) = saved_journal {
+                self.journal = backup;
+            }
             self.recover(ev);
+        } else if let Some((_, filtered)) = saved_journal {
+            self.journal = filtered;
         }
+
         let outcome = Outcome {
             slot,
             output,
@@ -927,30 +1029,42 @@ impl Resident {
             duration: timed_duration.unwrap_or(duration),
             timed_duration,
         };
-        Ok(StepRun {
+        Ok(Ok(StepRun {
             outcome,
-            library,
+            path: source_path,
             dims,
-        })
+        }))
     }
 
-    fn commit(&mut self, delta: Delta, run: &StepRun, journal: bool) {
-        for index in delta.remove_items.iter().rev() {
-            self.items.remove(*index);
+    fn commit(&mut self, ev: &Evaluator, delta: Delta, run: &StepRun, journal: bool) -> Result<()> {
+        self.items
+            .retain(|entry| !delta.remove_item_ids.contains(&entry.id));
+        let mut added_type = delta.replaces_type;
+        let pure_items = delta.vars.is_empty() && delta.funcs.is_empty();
+        let mut entry_item_ids = Vec::new();
+        for item in delta.items {
+            if item.kind == ItemKind::Type {
+                added_type = true;
+            }
+            let id = self.next_item_id;
+            self.next_item_id += 1;
+            if pure_items {
+                entry_item_ids.push(id);
+            }
+            self.items.push(TrackedItem { id, item });
         }
-        self.items.extend(delta.items);
         for (func, symbol) in delta.funcs {
             self.funcs.retain(|f| f.name != func.name);
             self.funcs.push(Func {
                 name: func.name,
                 symbol,
                 proto: func.proto,
-                #[cfg(windows)]
-                import_library: run.library.path.with_extension("dll.a"),
             });
         }
         for (offset, decl) in delta.vars.into_iter().enumerate() {
             let slot = delta.first_slot + offset;
+            self.historical_var_decls
+                .push((decl.declspec.clone(), decl.declarator.clone()));
             self.vars.retain(|v| v.decl.name != decl.name);
             let dim = run
                 .dims
@@ -960,11 +1074,16 @@ impl Resident {
             self.vars.push(Var { decl, slot, dim });
         }
         if journal {
-            self.journal.push(Library {
-                path: run.library.path.clone(),
-                symbol: run.library.symbol.clone(),
+            self.journal.push(JournalEntry {
+                path: run.path.clone(),
+                item_ids: entry_item_ids,
+                aggregate_printer: false,
             });
         }
+        if added_type {
+            self.refresh_aggregate_printers(ev)?;
+        }
+        Ok(())
     }
 
     /// Resident mode only allows output: calls that read input or change
@@ -984,7 +1103,8 @@ impl Resident {
 
     fn empty_delta(&self) -> Delta {
         Delta {
-            remove_items: Vec::new(),
+            remove_item_ids: Vec::new(),
+            replaces_type: false,
             items: Vec::new(),
             funcs: Vec::new(),
             vars: Vec::new(),
@@ -1010,7 +1130,6 @@ impl Resident {
             before: &before,
             input,
             after: &after,
-            bits: matches!(probe, codegen::Probe::Bits(_)),
         };
         match self.attempt(ev, &body, Slot::Expr)? {
             Ok(run) => Ok(Eval::Done(Box::new(run.outcome))),
@@ -1026,48 +1145,169 @@ impl Resident {
         result
     }
 
-    /// `%timeit`: compile the benchmark once and run it in the runner with
-    /// growing loop counts. Like IPython, it executes against the live state,
-    /// so a statement such as `n++` really does change `n`.
+    /// `%timeit`: define the benchmark function once in `clang-repl`, then
+    /// invoke it repeatedly with growing loop counts without recompiling.
     pub fn timeit(&mut self, ev: &Evaluator, _session: &Session, input: &str) -> Result<Eval> {
         if let Some(message) = Self::forbidden(input) {
             return Ok(Eval::CompileError(message));
         }
-        let loops = format!("(uint64_t)(uintptr_t)cs_slot[{}]", SLOT_CAP - 1);
+        let macro_directives: Vec<String> = self
+            .user_macro_directives()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let macro_refs: Vec<&str> = macro_directives.iter().map(String::as_str).collect();
+        let bind_all_vars = bindings::has_opaque_user_macros(&macro_refs);
         let mut text = input.trim().to_string();
         let mut repaired = false;
-        let compiled = loop {
-            let (before, after) = codegen::timeit_parts(&text, &loops);
-            let body = Body::Wrapped {
-                before: &before,
-                input: &text,
-                after: &after,
-                bits: false,
+        let (fn_name, warnings) = loop {
+            let number = self.next_step;
+            self.next_step += 1;
+            let fn_name = format!("cs_timeit_{number}");
+            let check_fn = format!("cs_timeit_check_{number}");
+            let expanded = bindings::expand_user_macros(&text, &macro_refs);
+            let referenced: std::collections::HashSet<String> = if bind_all_vars {
+                std::collections::HashSet::new()
+            } else {
+                lex::identifiers(&expanded).into_iter().collect()
             };
-            let delta = self.empty_delta();
-            match self.compile_step(ev, &delta, &body) {
-                Ok(compiled) => break compiled,
-                Err(_) if !repaired && !text.ends_with(';') => {
-                    text.push(';');
-                    repaired = true;
+            let (before, after) = codegen::timeit_parts(&expanded, "_cs_arg_loops");
+            let mut src = format!("void {fn_name}(uint64_t _cs_arg_loops)\n{{\n");
+            src.push_str("    CS_MARK(CS_M_NEW);\n");
+            let mut bindings = Vec::new();
+            for var in &self.vars {
+                if !bind_all_vars && !referenced.contains(&var.decl.name) {
+                    continue;
                 }
-                Err(diagnostics) => return Ok(Eval::CompileError(diagnostics)),
+                let pointer = format!("cs_p{}", var.slot);
+                src.push_str(&format!(
+                    "    {} = cs_slot[{}];\n",
+                    var.decl.pointer_decl(&pointer, var.dim),
+                    var.slot,
+                ));
+                bindings.push((pointer, var.decl.name.clone()));
             }
-        };
-        let library = Library {
-            path: compiled.library.path.clone(),
-            symbol: compiled.library.symbol.clone(),
-        };
-        let warnings = compiled.warnings.clone();
-        ev.timeit_report(|count| {
-            let compiled = Compiled {
-                library: Library {
-                    path: library.path.clone(),
-                    symbol: library.symbol.clone(),
-                },
-                warnings: warnings.clone(),
+            src.push_str(&before);
+            let new_start_line = line_of(&src);
+            let new_line_count = expanded.lines().count().max(1);
+            src.push_str(&expanded);
+            src.push_str(&after);
+            src.push_str("    CS_MARK(CS_M_DONE);\n}\n");
+            src.push_str(&format!(
+                "__attribute__((constructor)) static void {check_fn}(void) {{ CS_MARK(CS_M_NEW); CS_MARK(CS_M_DONE); }}\n"
+            ));
+            let src = bindings::rewrite(&src, &fn_name, &bindings);
+            let assembled = Assembled {
+                src,
+                new_start_line,
+                new_line_count,
+                wrapped: false,
+                bindings,
+                macro_rollback: String::new(),
             };
-            Ok(self.execute(ev, compiled, Slot::Expr, count)?.outcome)
+            let source_path = ev.dir.path().join(format!("timeit_{number}.c"));
+            if let Err(error) = std::fs::write(&source_path, &assembled.src) {
+                return Ok(Eval::CompileError(i18n::text_with(
+                    "temp-source-write-error",
+                    &[("error", error.to_string())],
+                )));
+            }
+            let cmd = include_directive(&source_path);
+            let timeout = ev.timeout;
+            let sync_id_used = self.ensure_repl(ev)?.next_sync;
+            let res = self.ensure_repl(ev)?.exec(&cmd, timeout);
+            let sync_marker = format!("{M_SYNC}{sync_id_used}");
+            let out_str = strip_sync_tail(&res.out, sync_marker.as_bytes());
+            let err_str = strip_sync_tail(&res.err, sync_marker.as_bytes());
+            if !matches!(res.end, End::Done) {
+                self.recover(ev);
+                let message = match &res.end {
+                    End::Interrupted => i18n::text("program-interrupted"),
+                    End::Timeout => i18n::text_with(
+                        "compiler-timeout",
+                        &[("seconds", ev.timeout.as_secs().to_string())],
+                    ),
+                    End::Exited(status) => status
+                        .as_ref()
+                        .and_then(describe_abnormal)
+                        .unwrap_or_else(|| i18n::text("program-exited-early")),
+                    End::Done => unreachable!(),
+                };
+                return Ok(Eval::CompileError(message));
+            }
+            if out_str.contains(M_NEW) || err_str.contains(M_NEW) {
+                let raw_warnings = err_str.split(M_NEW).next().unwrap_or("");
+                let warnings = if raw_warnings.trim().is_empty() {
+                    String::new()
+                } else {
+                    errmap::only_new(&Self::remap_diagnostics(
+                        raw_warnings,
+                        ev,
+                        &source_path,
+                        &assembled,
+                    ))
+                };
+                break (fn_name, warnings);
+            }
+            if !repaired && !text.ends_with(';') {
+                text.push(';');
+                repaired = true;
+                continue;
+            }
+            let diag = Self::remap_diagnostics(&err_str, ev, &source_path, &assembled);
+            return Ok(Eval::CompileError(errmap::drop_stale_warnings(&diag)));
+        };
+
+        ev.timeit_report(|count| {
+            let cmd = format!("{fn_name}({count}ULL);");
+            let started = Instant::now();
+            let timeout = ev.timeout;
+            let sync_id_used = self.ensure_repl(ev)?.next_sync;
+            let result = self.ensure_repl(ev)?.exec(&cmd, timeout);
+            let duration = started.elapsed();
+
+            let sync_marker = format!("{M_SYNC}{sync_id_used}");
+            let out_str = strip_sync_tail(&result.out, sync_marker.as_bytes());
+            let err_str = strip_sync_tail(&result.err, sync_marker.as_bytes());
+            let out_parts = split_new(&out_str, true);
+            let err_parts = split_new(&err_str, false);
+            let abnormal = match &result.end {
+                End::Interrupted => Some(i18n::text("program-interrupted")),
+                End::Timeout => Some(i18n::text_with(
+                    "program-killed",
+                    &[("seconds", ev.timeout.as_secs().to_string())],
+                )),
+                End::Exited(status) => status
+                    .as_ref()
+                    .and_then(describe_abnormal)
+                    .or_else(|| Some(i18n::text("program-exited-early"))),
+                End::Done if result.truncated => Some(i18n::text_with(
+                    "program-output-truncated",
+                    &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
+                )),
+                End::Done => None,
+            };
+            if abnormal.is_some() {
+                self.recover(ev);
+            }
+            Ok(Outcome {
+                slot: Slot::Expr,
+                output: out_parts.output,
+                value: out_parts.value.filter(|_| abnormal.is_none()),
+                errors: err_parts.output,
+                runtime_report: None,
+                streamed_output_needs_newline: false,
+                stdin_events: Vec::new(),
+                warnings: warnings.clone(),
+                abnormal,
+                rewritten: None,
+                scoped_rebind: false,
+                source_scoped_rebind: false,
+                file_replacement: None,
+                unprintable: false,
+                duration,
+                timed_duration: None,
+            })
         })
     }
 
@@ -1119,8 +1359,8 @@ impl Resident {
             .vars
             .iter()
             .any(|new| self.vars.iter().any(|old| old.decl.name == new.name));
-        let remove_items = match self.replaced_items(&plan.items) {
-            Ok(indices) => indices,
+        let (remove_item_ids, replaces_type) = match self.replaced_items(&plan.items) {
+            Ok(res) => res,
             Err(tag) => {
                 let name = tag.rsplit(' ').next().unwrap_or(&tag).to_string();
                 return Ok(Err(i18n::text_with(
@@ -1129,7 +1369,7 @@ impl Resident {
                 )));
             }
         };
-        if self.next_slot + plan.vars.len() >= SLOT_CAP - 1 {
+        if self.next_slot + plan.vars.len() >= SLOT_CAP {
             return Ok(Err(i18n::text("resident-slots-exhausted")));
         }
         let number = self.next_step;
@@ -1139,7 +1379,8 @@ impl Resident {
             .map(|f| (f.clone(), format!("cs_fn_{}_{number}", f.name)))
             .collect();
         let delta = Delta {
-            remove_items,
+            remove_item_ids,
+            replaces_type,
             items: plan.items.clone(),
             funcs,
             vars: plan.vars.clone(),
@@ -1161,7 +1402,7 @@ impl Resident {
         };
         if run.outcome.abnormal.is_none() {
             self.next_slot += plan.vars.len();
-            self.commit(delta, &run, true);
+            self.commit(ev, delta, &run, true)?;
             run.outcome.source_scoped_rebind = source_scoped_rebind;
             if plan.rewritten {
                 run.outcome.rewritten = Some(format!("{input};"));
@@ -1170,15 +1411,9 @@ impl Resident {
         Ok(Ok(run.outcome))
     }
 
-    /// Compile and run `body` against the current state, committing nothing.
+    /// Run `body` against the current state, committing nothing.
     fn attempt(&mut self, ev: &Evaluator, body: &Body, slot: Slot) -> Result<Attempt> {
-        let delta = Delta {
-            remove_items: Vec::new(),
-            items: Vec::new(),
-            funcs: Vec::new(),
-            vars: Vec::new(),
-            first_slot: self.next_slot,
-        };
+        let delta = self.empty_delta();
         self.step(ev, &delta, body, slot)
     }
 
@@ -1270,9 +1505,10 @@ impl Resident {
         let journal = run.outcome.abnormal.is_none()
             && (run.outcome.slot == Slot::Stmt || session.must_replay(input));
         if journal {
-            self.journal.push(Library {
-                path: run.library.path.clone(),
-                symbol: run.library.symbol.clone(),
+            self.journal.push(JournalEntry {
+                path: run.path,
+                item_ids: Vec::new(),
+                aggregate_printer: false,
             });
         }
         run.outcome
@@ -1300,9 +1536,53 @@ impl Resident {
     }
 }
 
-/// Show the names the user typed instead of the generated step entry point
-/// (`cs_step_7` reads as `main`, matching replay mode) and function symbols
-/// (`cs_fn_add_3` reads as `add`).
+/// Remove `clang-repl` wrapper chatter (`In file included from <<< inputs >>>`,
+/// `input_line_N`, `error: Parsing failed.`) and rewrite references to other
+/// temp files in `session_dir` so internal paths never leak to the user.
+fn clean_clang_repl_diagnostics(raw: &str, session_dir: &Path, current_source: &Path) -> String {
+    let dir_native = session_dir.display().to_string();
+    let dir_fwd = dir_native.replace('\\', "/");
+    let current_native = current_source.display().to_string();
+    let current_fwd = current_native.replace('\\', "/");
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "error: Parsing failed."
+            || trimmed.starts_with("In file included from <<< inputs >>>")
+            || trimmed.starts_with("In file included from input_line_")
+            || trimmed.starts_with("<<< inputs >>>:")
+            || trimmed.starts_with("input_line_")
+        {
+            continue;
+        }
+        if !line.starts_with(&current_native)
+            && !line.starts_with(&current_fwd)
+            && let Some(rest) = line
+                .strip_prefix(&dir_native)
+                .or_else(|| line.strip_prefix(&dir_fwd))
+            && let Some(after_sep) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))
+            && let Some((file, loc_and_msg)) = after_sep.split_once(':')
+        {
+            let tag = if file == "prelude.h" || file.starts_with("agg_") {
+                "<generated>"
+            } else {
+                "<session>"
+            };
+            out.push_str(tag);
+            out.push(':');
+            out.push_str(loc_and_msg);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Show the names the user typed instead of generated entry points
+/// (`cs_step_7` / `cs_timeit_7` read as `main`, matching replay mode) and
+/// function symbols (`cs_fn_add_3` reads as `add`).
 fn demangle(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -1313,11 +1593,11 @@ fn demangle(text: &str) -> String {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(tail.len());
         let token = &tail[..end];
-        let replacement = if token.starts_with("cs_step_")
-            && token["cs_step_".len()..]
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-        {
+        let is_step = token
+            .strip_prefix("cs_step_")
+            .or_else(|| token.strip_prefix("cs_timeit_"))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        let replacement = if is_step {
             Some("main".to_string())
         } else {
             token
@@ -1353,13 +1633,6 @@ fn take_dims(output: &str) -> (String, Vec<(usize, usize)>) {
     (clean, dims)
 }
 
-impl Resident {
-    pub fn new() -> Result<Self> {
-        // The runner starts lazily: its stdin depends on how c-shell is used.
-        Ok(Self::default())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1368,6 +1641,10 @@ mod tests {
     fn generated_names_are_replaced_by_what_the_user_typed() {
         assert_eq!(
             demangle("<input>: In function ‘cs_step_12’:\n"),
+            "<input>: In function ‘main’:\n"
+        );
+        assert_eq!(
+            demangle("<input>: In function ‘cs_timeit_4’:\n"),
             "<input>: In function ‘main’:\n"
         );
         assert_eq!(
@@ -1386,23 +1663,74 @@ mod tests {
     }
 
     #[test]
-    fn output_limit_still_detects_a_split_completion_marker() {
+    fn output_limit_still_detects_a_split_sync_marker() {
         let mut bytes = vec![b'x'; proc::MAX_CAPTURE_BYTES - 2];
+        let marker = format!("{M_SYNC}42");
+        let marker_bytes = marker.as_bytes();
         let (mut done, mut truncated) = (false, false);
         let mut tail = Vec::new();
         let mut chunk = vec![b'x'; 16];
-        chunk.extend_from_slice(&M_DONE.as_bytes()[..5]);
-        absorb(&mut bytes, &chunk, &mut done, &mut truncated, &mut tail);
+        chunk.extend_from_slice(&marker_bytes[..5]);
+        absorb(
+            &mut bytes,
+            &chunk,
+            marker_bytes,
+            &mut done,
+            &mut truncated,
+            &mut tail,
+        );
         assert!(truncated);
+        assert!(!done);
+        // Marker bytes without trailing line ending must not finish early.
+        absorb(
+            &mut bytes,
+            &marker_bytes[5..],
+            marker_bytes,
+            &mut done,
+            &mut truncated,
+            &mut tail,
+        );
+        assert!(!done);
+        // Split CRLF (`\r` then `\n`) completes the sentinel cleanly.
+        absorb(
+            &mut bytes,
+            b"\r",
+            marker_bytes,
+            &mut done,
+            &mut truncated,
+            &mut tail,
+        );
         assert!(!done);
         absorb(
             &mut bytes,
-            &M_DONE.as_bytes()[5..],
+            b"\n",
+            marker_bytes,
             &mut done,
             &mut truncated,
             &mut tail,
         );
         assert!(done);
         assert_eq!(bytes.len(), proc::MAX_CAPTURE_BYTES);
+    }
+
+    #[test]
+    fn cleans_clang_repl_wrapper_lines_and_scrubs_other_temp_files() {
+        let dir = Path::new("/tmp/cs_test");
+        let current = dir.join("step_2.c");
+        let raw = "\
+In file included from <<< inputs >>>:1:
+In file included from input_line_5:1:
+/tmp/cs_test/step_2.c:3:5: error: redefinition of 'Q'
+/tmp/cs_test/step_0.c:1:8: note: previous definition is here
+/tmp/cs_test/prelude.h:10:1: note: expanded from macro
+error: Parsing failed.
+";
+        let cleaned = clean_clang_repl_diagnostics(raw, dir, &current);
+        assert!(!cleaned.contains("<<< inputs >>>"), "{cleaned}");
+        assert!(!cleaned.contains("input_line_5"), "{cleaned}");
+        assert!(!cleaned.contains("Parsing failed"), "{cleaned}");
+        assert!(cleaned.contains("/tmp/cs_test/step_2.c:3:5:"), "{cleaned}");
+        assert!(cleaned.contains("<session>:1:8: note:"), "{cleaned}");
+        assert!(cleaned.contains("<generated>:10:1: note:"), "{cleaned}");
     }
 }

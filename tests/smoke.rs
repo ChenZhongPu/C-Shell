@@ -48,7 +48,7 @@ fn is_ftlc_binary(path: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
-fn test_resident_compiler() -> std::path::PathBuf {
+fn test_non_ftlc_compiler() -> std::path::PathBuf {
     if let Some(cc) = std::env::var_os("CC").filter(|c| !c.is_empty())
         && let Ok(path) = which::which(&cc)
         && !is_ftlc_binary(&path)
@@ -60,7 +60,21 @@ fn test_resident_compiler() -> std::path::PathBuf {
             return path;
         }
     }
-    panic!("no shared-library test compiler (clang, gcc) found on PATH");
+    panic!("no non-FTLC test compiler (clang, gcc) found on PATH");
+}
+
+#[cfg(any(unix, windows))]
+fn clang_repl_available() -> bool {
+    let required = std::env::var_os("C_SHELL_TEST_REQUIRE_CLANG_REPL")
+        .is_some_and(|v| v != "0" && !v.is_empty());
+    let found = which::which("clang-repl").is_ok();
+    if required {
+        assert!(
+            found,
+            "C_SHELL_TEST_REQUIRE_CLANG_REPL is set, but clang-repl is not on PATH"
+        );
+    }
+    found
 }
 
 impl Drop for ChildGuard {
@@ -2341,26 +2355,24 @@ exec "$C_SHELL_CHECK_CC" "$@"
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let run = |resident: bool, inputs: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_c-shell"));
-        let underlying = if resident {
-            test_resident_compiler()
-        } else {
-            test_compiler()
-        };
         command
             .arg("--cc")
             .arg(&wrapper)
             .args(["--lang", "zh"])
-            .env("C_SHELL_CHECK_LOG", &log)
-            .env("C_SHELL_CHECK_CC", underlying);
+            .env("C_SHELL_CHECK_LOG", &log);
         if resident {
+            let repl = which::which("clang-repl").ok()?;
+            command.env("C_SHELL_CHECK_CC", repl);
             command.arg("--resident");
+        } else {
+            command.env("C_SHELL_CHECK_CC", test_compiler());
         }
         for input in inputs {
             command.args(["-e", input]);
         }
-        command.output().unwrap()
+        Some(command.output().unwrap())
     };
-    let plain = run(false, &["42"]);
+    let plain = run(false, &["42"]).unwrap();
     assert!(
         plain.status.success(),
         "{}",
@@ -2370,16 +2382,19 @@ exec "$C_SHELL_CHECK_CC" "$@"
         !log.exists(),
         "ordinary evaluation must not probe sanitizers"
     );
-    let resident = run(
-        true,
-        &["%check --address 42", "%check --undefined 43", "42"],
-    );
-    assert!(!resident.status.success());
-    assert_eq!(String::from_utf8_lossy(&resident.stdout), "42\n");
-    assert!(
-        !log.exists(),
-        "resident checks must not probe sanitizer support"
-    );
+    if clang_repl_available() {
+        let resident = run(
+            true,
+            &["%check --address 42", "%check --undefined 43", "42"],
+        )
+        .unwrap();
+        assert!(!resident.status.success());
+        assert_eq!(String::from_utf8_lossy(&resident.stdout), "42\n");
+        assert!(
+            !log.exists(),
+            "resident checks must not probe sanitizer support"
+        );
+    }
     let checked = run(
         false,
         &[
@@ -2389,7 +2404,8 @@ exec "$C_SHELL_CHECK_CC" "$@"
             "%check --undefined 44",
             "42",
         ],
-    );
+    )
+    .unwrap();
     assert!(!checked.status.success());
     let stderr = String::from_utf8_lossy(&checked.stderr);
     assert_eq!(
@@ -2734,7 +2750,7 @@ fn buffered_character_reads_do_not_wait_for_another_input_line() {
     );
 }
 
-/// Evaluate `codes` with `-e` in resident (Step-DLL) mode.
+/// Evaluate `codes` with `-e` in resident (`clang-repl`) mode.
 #[cfg(any(unix, windows))]
 fn resident_evals(timeout: u32, codes: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_c-shell"));
@@ -2760,7 +2776,56 @@ fn resident_stdout(codes: &[&str]) -> String {
 
 #[cfg(any(unix, windows))]
 #[test]
+fn resident_requires_clang_repl_without_fallback() {
+    // 1. With no `clang-repl` on PATH (even when `gcc`/`clang` or `CC` exist),
+    // `--resident` fails immediately and never falls back to another compiler.
+    let empty_dir = tempfile::tempdir().unwrap();
+    for (lang, expected) in [
+        ("en", "clang-repl is required for --resident mode"),
+        ("zh", "--resident 常驻模式需要 clang-repl"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+            .env("PATH", empty_dir.path())
+            .env("CC", test_compiler())
+            .args(["--no-color", "--lang", lang, "--resident", "-e", "1 + 1"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{lang}: expected failure");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{lang}: {stderr}");
+    }
+
+    // 2. Passing a regular compiler via `--cc` in `--resident` mode also fails
+    // immediately without falling back to PATH `clang-repl`.
+    let cc = test_compiler();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+        .args([
+            "--no-color",
+            "--lang",
+            "en",
+            "--resident",
+            "--cc",
+            &cc.display().to_string(),
+            "-e",
+            "1 + 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("--resident requires clang-repl")
+            || stderr.contains("clang-repl is required for --resident mode"),
+        "{stderr}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
 fn resident_rejects_runtime_checks_without_changing_session_state() {
+    if !clang_repl_available() {
+        return;
+    }
     for (language, message) in [
         ("en", "%check is unavailable in resident mode"),
         ("zh", "常驻模式下无法使用 %check"),
@@ -2799,6 +2864,9 @@ fn resident_rejects_runtime_checks_without_changing_session_state() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_state_lives_in_one_process_instead_of_being_replayed() {
+    if !clang_repl_available() {
+        return;
+    }
     let (header, first, query) = if cfg!(windows) {
         (
             "#include <windows.h>",
@@ -2819,6 +2887,9 @@ fn resident_state_lives_in_one_process_instead_of_being_replayed() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_variables_arrays_and_structs_survive_between_inputs() {
+    if !clang_repl_available() {
+        return;
+    }
     let out = resident_stdout(&[
         "int x = 42;",
         "x = x + 1;",
@@ -2870,6 +2941,9 @@ fn assert_source_compiles_and_runs(source: &str) {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_source_preserves_rebinding_scopes_and_old_pointers() {
+    if !clang_repl_available() {
+        return;
+    }
     let source = resident_stdout(&[
         "#include <stdlib.h>",
         "int i = 0;",
@@ -2886,6 +2960,9 @@ fn resident_source_preserves_rebinding_scopes_and_old_pointers() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_raw_source_preserves_rebinding_scopes() {
+    if !clang_repl_available() {
+        return;
+    }
     let source = resident_stdout(&[
         "int i = 0;",
         "int *old = &i;",
@@ -2899,6 +2976,9 @@ fn resident_raw_source_preserves_rebinding_scopes() {
 #[cfg(any(unix, windows))]
 #[test]
 fn failed_resident_rebinding_does_not_change_the_source_view() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(15, &["int i = 0;", "int i = missing;", "%src"]);
     assert!(!output.status.success());
     let source = String::from_utf8_lossy(&output.stdout);
@@ -2910,6 +2990,9 @@ fn failed_resident_rebinding_does_not_change_the_source_view() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_function_redefinition_rebinds_the_name() {
+    if !clang_repl_available() {
+        return;
+    }
     let out = resident_stdout(&[
         "int f(int n) { return n + 1; }",
         "int g(int n) { return f(n) * 10; }",
@@ -2924,6 +3007,9 @@ fn resident_function_redefinition_rebinds_the_name() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_initializers_use_persistent_addresses() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -2951,6 +3037,9 @@ fn resident_initializers_use_persistent_addresses() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_bindings_respect_members_scopes_and_expanded_macros() {
+    if !clang_repl_available() {
+        return;
+    }
     let out = resident_stdout(&[
         "struct P { int x; };",
         "struct P p = {42};",
@@ -2974,6 +3063,9 @@ fn resident_bindings_respect_members_scopes_and_expanded_macros() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_rejected_declaration_is_not_executed_or_retained() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -2998,6 +3090,9 @@ fn resident_rejected_declaration_is_not_executed_or_retained() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_output_overflow_rolls_back_mutations_before_continuing() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -3025,6 +3120,9 @@ fn resident_output_overflow_rolls_back_mutations_before_continuing() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_time_measures_initializers_once_and_commits_variables() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -3051,6 +3149,9 @@ fn resident_time_measures_initializers_once_and_commits_variables() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_function_addresses_and_heap_objects_survive_across_steps() {
+    if !clang_repl_available() {
+        return;
+    }
     let out = resident_stdout(&[
         "int value = 5;",
         "int *address = &value;",
@@ -3072,6 +3173,9 @@ fn resident_function_addresses_and_heap_objects_survive_across_steps() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_recovers_cross_step_functions_and_allocations() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -3097,33 +3201,167 @@ fn resident_recovers_cross_step_functions_and_allocations() {
     );
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[test]
 fn resident_compiler_change_clears_session() {
-    for compiler in ["gcc", "clang"] {
-        if !Command::new(compiler)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return;
-        }
+    if !clang_repl_available() {
+        return;
     }
+    let repl = which::which("clang-repl").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let alt_repl = dir.path().join("clang-repl-alt");
+    std::os::unix::fs::symlink(&repl, &alt_repl).unwrap();
+
+    // Switching `%cc` to a non-clang-repl compiler is rejected without clearing
+    // the active session; switching to another clang-repl path clears it.
+    let cc = test_compiler();
+    let reject_cmd = format!("%cc {}", cc.display());
+    let switch_cmd = format!("%cc {}", alt_repl.display());
     let output = resident_evals(
         15,
-        &["%cc clang", "int stale = 7;", "%cc gcc", "stale", "42"],
+        &[
+            "int stale = 7;",
+            &reject_cmd,
+            "stale",
+            &switch_cmd,
+            "stale",
+            "42",
+        ],
     );
     assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("compiler changed"), "{stderr}");
+    assert!(
+        stderr.contains("--resident requires clang-repl"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("clang-repl changed"), "{stderr}");
     assert!(stderr.contains("stale"), "{stderr}");
+    assert!(stdout.starts_with("7\n"), "{stdout}");
     assert!(stdout.trim_end().ends_with("42"), "{stdout}");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn resident_unused_type_redefinition_std_switch_and_failed_func_rollback() {
+    if !clang_repl_available() {
+        return;
+    }
+    let output = resident_evals(
+        15,
+        &[
+            "struct Unused { int a; };",
+            "struct Unused { int a; int b; };",
+            "struct Unused u = { 3, 4 };",
+            "u",
+            "int f(int n) { return n + 1; }",
+            "int f(int n) { return missing_name; }",
+            "f(10)",
+            "%std c17",
+            "f(20)",
+        ],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing_name"), "{stderr}");
+    assert!(stdout.contains("{ .a = 3, .b = 4 }\n"), "{stdout}");
+    assert!(stdout.contains("11\n"), "{stdout}");
+    assert!(stdout.contains("(-std=c17)\n"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("21"), "{stdout}");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn resident_review_fixes_cover_macro_comments_rollback_and_type_safety() {
+    if !clang_repl_available() {
+        return;
+    }
+
+    // 1. Macro bodies with trailing `//` or `/* */` comments must expand cleanly
+    //    without swallowing the rest of the line, while string literals with
+    //    `//` stay intact; multi-line macros must roll back cleanly on failure;
+    //    `#undef` of an opaque macro must leave `%timeit` working cleanly.
+    let macro_out = resident_evals(
+        15,
+        &[
+            "#define ANSWER 42 // trailing comment",
+            "ANSWER + 1",
+            "#define LABEL \"a // b\"",
+            "LABEL",
+            "#define ADD_ONE(v) \\\n  ((v) + 1)",
+            "#define ADD_ONE(v) 0\nint bad_macro_step = missing_sym;",
+            "ADD_ONE(10)",
+            "int xy = 7;",
+            "#define PLUS_ONE(v, ...) ((v) + 1)",
+            "PLUS_ONE(xy, 0)",
+            "%timeit PLUS_ONE(xy, 0)",
+            "#undef PLUS_ONE",
+            "%timeit xy + 1",
+        ],
+    );
+    assert!(!macro_out.status.success());
+    let stdout = String::from_utf8_lossy(&macro_out.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&macro_out.stderr);
+    assert!(stderr.contains("missing_sym"), "{stderr}");
+    assert!(stdout.contains("43\n"), "{stdout}");
+    assert!(stdout.contains("\"a // b\"\n"), "{stdout}");
+    assert!(stdout.contains("11\n"), "{stdout}");
+    assert!(stdout.contains("8\n"), "{stdout}");
+    assert_eq!(stdout.matches("per loop").count(), 2, "{stdout}");
+
+    // 2. A type replacement whose variable initializer crashes (or fails to
+    //    compile) must restore the previous journal and aggregate printers.
+    let type_crash = resident_evals(
+        15,
+        &[
+            "struct Keep { int y; } kept = { 9 };",
+            "struct Swap { int x; };",
+            "struct Swap { double z; } bad_compile = { missing_init };",
+            "sizeof(struct Swap) == sizeof(int)",
+            "struct Swap { double z; } bad_crash = { *(int *)0 };",
+            "kept",
+            "sizeof(struct Swap) == sizeof(int)",
+        ],
+    );
+    assert!(!type_crash.status.success());
+    let stdout = String::from_utf8_lossy(&type_crash.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&type_crash.stderr);
+    assert!(stderr.contains("missing_init"), "{stderr}");
+    assert!(stdout.contains("{ .y = 9 }\n"), "{stdout}");
+    assert_eq!(
+        stdout.lines().filter(|&l| l == "1").count(),
+        2,
+        "{stdout}\n{stderr}"
+    );
+
+    // 3. A type referenced by a shadowed variable slot (whose address may still
+    //    be held by live pointers) must remain pinned against redefinition, and
+    //    pointers to that shadowed slot must survive crash recovery.
+    let shadowed = resident_evals(
+        15,
+        &[
+            "struct Pin { int x; } p = { 5 };",
+            "int *ptr = &p.x;",
+            "int p = 99;",
+            "struct Pin { double y; };",
+            "abort();",
+            "*ptr == 5 && p == 99",
+        ],
+    );
+    assert!(!shadowed.status.success());
+    let stdout = String::from_utf8_lossy(&shadowed.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&shadowed.stderr);
+    assert!(stderr.contains("`Pin` is still used"), "{stderr}");
+    assert_eq!(stdout, "1\n", "{stdout}\n{stderr}");
 }
 
 #[cfg(windows)]
 #[test]
 fn resident_closes_dlls_before_removing_the_session_directory() {
+    if !clang_repl_available() {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let temp = root.path().join("session with spaces");
     std::fs::create_dir(&temp).unwrap();
@@ -3155,6 +3393,9 @@ fn resident_closes_dlls_before_removing_the_session_directory() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_rejects_variable_length_arrays_and_busy_type_redefinition() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(15, &["int n = 3;", "int v[n];"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3183,6 +3424,9 @@ fn resident_rejects_variable_length_arrays_and_busy_type_redefinition() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_restores_state_after_a_crash_or_timeout() {
+    if !clang_repl_available() {
+        return;
+    }
     // Windows process startup and compiler invocations can take longer on CI.
     let timeout = if cfg!(windows) { 8 } else { 2 };
     let output = resident_evals(
@@ -3214,6 +3458,9 @@ fn resident_restores_state_after_a_crash_or_timeout() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_reports_compile_errors_in_input_coordinates() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(15, &["int ok = 1;", "ok + missing"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3225,6 +3472,9 @@ fn resident_reports_compile_errors_in_input_coordinates() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_probes_read_the_live_state_instead_of_replaying() {
+    if !clang_repl_available() {
+        return;
+    }
     // `a == getpid()` is only true when the probe runs in the process that
     // executed `long a = getpid();`; a replayed program would be a new process.
     let (header, first, query) = if cfg!(windows) {
@@ -3259,6 +3509,9 @@ fn resident_probes_read_the_live_state_instead_of_replaying() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_time_and_timeit_use_the_live_session() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &["int n = 0;", "%time n = 5;", "n", "%timeit n++", "n > 100"],
@@ -3277,6 +3530,9 @@ fn resident_time_and_timeit_use_the_live_session() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_probes_report_errors_and_survive_crashes() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -3305,6 +3561,9 @@ fn resident_probes_report_errors_and_survive_crashes() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_declarations_without_initializers_are_zeroed_and_quiet() {
+    if !clang_repl_available() {
+        return;
+    }
     let output = resident_evals(
         15,
         &[
@@ -3328,6 +3587,9 @@ fn resident_declarations_without_initializers_are_zeroed_and_quiet() {
 #[cfg(any(unix, windows))]
 #[test]
 fn resident_mode_only_allows_output() {
+    if !clang_repl_available() {
+        return;
+    }
     // Output is fine, including to stderr and through fflush.
     let ok = resident_evals(
         15,
@@ -3367,7 +3629,7 @@ fn resident_mode_only_allows_output() {
 fn default_compiler_prefers_ftlc_falls_back_on_failure_and_skips_ftlc_for_resident() {
     use std::os::unix::fs::PermissionsExt;
 
-    let real_cc = test_resident_compiler();
+    let real_cc = test_non_ftlc_compiler();
     let dir = tempfile::tempdir().unwrap();
     let fake_ftlc = dir.path().join("ftlc");
     std::fs::write(
@@ -3414,38 +3676,42 @@ exec "$C_SHELL_REAL_CC" "$@"
     assert!(stdout.contains("ftlc 0.4.28 (x64-linux)"), "{stdout}");
     assert!(stdout.trim_end().ends_with("2"), "{stdout}");
 
-    // 2. Default `--resident` mode skips `ftlc` and falls back to clang/gcc.
-    let default_resident = Command::new(env!("CARGO_BIN_EXE_c-shell"))
-        .env_remove("CC")
-        .env("PATH", &path_env)
-        .env("C_SHELL_REAL_CC", &real_cc)
-        .args([
-            "--no-color",
-            "--lang",
-            "en",
-            "--resident",
-            "-e",
-            "%cc",
-            "-e",
-            "int x = 5;",
-            "-e",
-            "x + 1",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        default_resident.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default_resident.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&default_resident.stdout);
-    assert!(!stdout.contains("ftlc"), "{stdout}");
-    assert!(stdout.trim_end().ends_with("6"), "{stdout}");
+    // 2. `--resident` uses `clang-repl` directly (ignoring `ftlc`) when available.
+    if clang_repl_available() {
+        let default_resident = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+            .env_remove("CC")
+            .env("PATH", &path_env)
+            .env("C_SHELL_REAL_CC", &real_cc)
+            .args([
+                "--no-color",
+                "--lang",
+                "en",
+                "--resident",
+                "-e",
+                "%cc",
+                "-e",
+                "int x = 5;",
+                "-e",
+                "x + 1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            default_resident.status.success(),
+            "{}",
+            String::from_utf8_lossy(&default_resident.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&default_resident.stdout);
+        assert!(stdout.contains("clang-repl"), "{stdout}");
+        assert!(!stdout.contains("ftlc"), "{stdout}");
+        assert!(stdout.trim_end().ends_with("6"), "{stdout}");
+    }
 
-    // 3. Explicit `--resident --cc ftlc` fails cleanly with localized guidance.
+    // 3. Explicit `--resident --cc ftlc` fails cleanly with localized guidance
+    // and never falls back to another compiler.
     for (lang, expected) in [
-        ("en", "FTLC does not support shared libraries"),
-        ("zh", "FTLC 不支持 --resident 所需的共享库"),
+        ("en", "--resident requires clang-repl"),
+        ("zh", "--resident 需要 clang-repl"),
     ] {
         let rejected = Command::new(env!("CARGO_BIN_EXE_c-shell"))
             .env_remove("CC")
@@ -3469,32 +3735,34 @@ exec "$C_SHELL_REAL_CC" "$@"
     }
 
     // 4. `%cc ftlc` inside `--resident` is rejected without clearing the session.
-    let switch_rejected = Command::new(env!("CARGO_BIN_EXE_c-shell"))
-        .env_remove("CC")
-        .env("PATH", &path_env)
-        .env("C_SHELL_REAL_CC", &real_cc)
-        .args([
-            "--no-color",
-            "--lang",
-            "en",
-            "--resident",
-            "-e",
-            "int keep = 9;",
-            "-e",
-            "%cc ftlc",
-            "-e",
-            "keep",
-        ])
-        .output()
-        .unwrap();
-    assert!(!switch_rejected.status.success());
-    let stdout = String::from_utf8_lossy(&switch_rejected.stdout);
-    let stderr = String::from_utf8_lossy(&switch_rejected.stderr);
-    assert!(
-        stderr.contains("FTLC does not support shared libraries"),
-        "{stderr}"
-    );
-    assert_eq!(stdout, "9\n");
+    if clang_repl_available() {
+        let switch_rejected = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+            .env_remove("CC")
+            .env("PATH", &path_env)
+            .env("C_SHELL_REAL_CC", &real_cc)
+            .args([
+                "--no-color",
+                "--lang",
+                "en",
+                "--resident",
+                "-e",
+                "int keep = 9;",
+                "-e",
+                "%cc ftlc",
+                "-e",
+                "keep",
+            ])
+            .output()
+            .unwrap();
+        assert!(!switch_rejected.status.success());
+        let stdout = String::from_utf8_lossy(&switch_rejected.stdout);
+        let stderr = String::from_utf8_lossy(&switch_rejected.stderr);
+        assert!(
+            stderr.contains("--resident requires clang-repl"),
+            "{stderr}"
+        );
+        assert_eq!(stdout, "9\n");
+    }
 
     // 5. A broken `ftlc` on PATH falls back cleanly to clang/gcc in replay mode.
     std::fs::write(&fake_ftlc, "#!/bin/sh\nexit 1\n").unwrap();

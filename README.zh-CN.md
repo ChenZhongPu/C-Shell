@@ -27,9 +27,9 @@
   ·
   <a href="#使用方式与命令">使用方式</a>
   ·
-  <a href="#重放模式性能">性能测试</a>
+  <a href="PERFORMANCE.md">性能测试</a>
   ·
-  <a href="#运行模式与文档">更多文档</a>
+  <a href="#架构与运行模式">架构与文档</a>
 </p>
 
 <p align="center">
@@ -62,9 +62,11 @@ Out[5]: 1
 
 ## 主要特点
 
-- **由真实编译器给出答案。** 支持 **[FTLC](https://github.com/rysana-os/ftlc)**
-  （推荐，检测到时默认优先，单进程极速编译）、LLVM/Apple Clang 和 GNU GCC
-  （Windows 上为 WinLibs），语言规则、ABI 行为与诊断完全来自你的真实工具链。
+- **双后端架构，真实工具链驱动。** 默认**重放模式（Replay）**支持
+  **[FTLC](https://github.com/rysana-os/ftlc)**（推荐）、LLVM/Apple Clang 和
+  GNU GCC（Windows 上为 WinLibs）；可选的 `--resident` **增量常驻模式（Persistent
+  state）**直接基于 LLVM `clang-repl` 实现毫秒级增量 JIT 求值——语言规则、ABI
+  与诊断始终来自真实编译器。
 - **有状态的 C 会话。** 声明、语句、函数和类型可供后续输入复用，同时保留真实 C
   作用域规则（局部重声明自动遮蔽、文件作用域原位替换）。
 - **丰富的值与类型检查。** 自动打印标量、字符串、数组、结构体和 `u8"..."` 字面量，
@@ -82,12 +84,15 @@ Out[5]: 1
 Clang）与 GNU GCC。其他编译器不在当前支持和测试范围内。
 
 > [!TIP]
-> **日常交互式使用推荐安装 FTLC。** 默认重放模式下每次求值都会重新编译完整会话，
-> FTLC 采用单进程直出机器码的架构，可将交互耗时大约缩短一半；默认即支持
-> C23（`gnu23`）并自带运行时与数学库，在 Windows 上也无需额外配置
-> MinGW/WinLibs。只要 `ftlc` 位于 `PATH` 中，c-shell 就会默认优先选用，未安装
-> 时自动回退到 `clang` 或 `gcc`（`--resident` 常驻模式需要共享库，也会自动回退
-> 到 `clang` 或 `gcc`）。
+> **如何选择后端？**
+> - **默认重放模式（完整功能）——推荐 FTLC**：支持 `%check`、VLA、`scanf`
+>   标准输入录制重放与文件/进程 I/O；FTLC 单进程直出机器码可将重放耗时缩减约
+>   一半（~30 ms vs GCC/Clang ~60 ms），默认支持 C23（`gnu23`）并自带运行时与
+>   数学库（Windows 免配置 MinGW）。只要 `ftlc` 在 `PATH` 中就会默认优先选用，
+>   否则自动回退到 `clang` 或 `gcc`。
+> - **最低延迟与持久化状态——使用 `--resident`（`clang-repl`）**：单步增量
+>   耗时仅 **~3 ms**（比 FTLC 重放快约 10 倍）且无需重跑历史耗时循环；代价是
+>   必须安装 LLVM `clang-repl`（不回退），且不支持 `%check`、VLA 与非输出 I/O。
 
 ### 1. 安装 C 编译器
 
@@ -110,6 +115,12 @@ irm https://ftlc.sh/install.ps1 | iex
 - **Windows**：安装 WinLibs GCC（或其他 MinGW-w64 GCC/Clang），并将其 `bin`
   目录加入 `PATH`；不支持 MSVC（`cl.exe`）与 `clang-cl`。
 
+**可选 — LLVM `clang-repl`（仅 `--resident` 常驻模式需要）：**
+- **Linux**：安装 `clang` / `clang-tools`（LLVM 18+ 内含 `clang-repl`）。
+- **macOS**：`brew install llvm`（Xcode Command Line Tools 不含 `clang-repl`，
+  安装后将 Homebrew LLVM 的 `bin` 加入 `PATH` 或使用 `--cc <路径>`）。
+- **Windows**：安装包含 `clang-repl.exe` 的官方 LLVM 发行版。
+
 ### 2. 安装 c-shell
 
 ```sh
@@ -129,7 +140,7 @@ c-shell                              # 自动检测：ftlc（默认）→ clang 
 c-shell --cc clang --std c23         # 指定编译器与语言标准
 c-shell --timeout 30                 # 每次编译或运行的最长秒数
 c-shell --lang zh                    # 强制中文界面（en 为英文）
-c-shell --resident                   # 启用常驻模式（使用 clang/gcc）
+c-shell --resident                   # 启用基于 clang-repl 的常驻模式（无回退）
 c-shell --web                        # 在本机打开浏览器终端
 c-shell --web --no-open              # 只显示本机网址，不自动打开
 c-shell -e 'sizeof(long)'            # 求值后退出（裸值输出到 stdout）
@@ -169,47 +180,29 @@ c-shell < demo.csh                   # 从标准输入批量运行
 各命令完整示例、多行续行规则、重复声明遮蔽/替换、Tab 补全以及 `--web` 浏览器终端
 详情请参阅 **[COMMANDS.zh-CN.md](COMMANDS.zh-CN.md)**。
 
-## 重放模式性能
+## 架构与运行模式
 
-默认的**重放模式**在每次输入时都会重新组装并完整编译整个会话。一个常见疑问是：
-当用户已经输入了较多语句（例如 200 条）时，编译耗时是否会明显变慢？
+<p align="center">
+  <img src="c-shell.svg" alt="c-shell 架构图：编译器重放后端（GCC/Clang/FTLC）与增量常驻后端（Clang-Repl）" width="460">
+</p>
 
-在 Linux（`x86_64`，release 模式）下使用内置基准 `benchmark_replay_scaling`
-实测（预热后 9 次中位数；历史语句为混合变量声明与算术更新，随后求值 `base + 1`）：
+`c-shell` 使用统一的交互前端（语法高亮、自动括号对齐、补全、历史与 `%type` /
+`%bits` / `%utf8` / `%where`），底层提供两种后端模式：
 
-| 已保留历史语句数 | FTLC `0.4.28` 总耗时 (ms) | GCC `16.2.1` 总耗时 (ms) | Clang `23.1.7` 总耗时 (ms) |
-|---:|---:|---:|---:|
-| 0 | 26.1 | 57.1 | 57.9 |
-| 50 | 31.3 | 56.9 | 67.3 |
-| 200 | 31.6 | 56.2 | 66.6 |
-| 500 | 36.7 | 56.4 | 61.9 |
-| 1000 | 36.9 | 61.8 | 62.4 |
+| 模式 | 参数 | 后端 | 特点 |
+| --- | --- | --- | --- |
+| **重放模式（Replay，默认）** | *（无）* | `ftlc` → `clang` → `gcc` | 每步完整重编译；支持 `%check`、VLA 与标准输入录制重放 |
+| **增量常驻模式（Persistent state）** | `--resident` | LLVM `clang-repl`（不回退） | 一次加载标准头（首步冷启动 ~33 ms），后续增量 JIT 约 ~3 ms 同进程保活；缺失 `clang-repl` 时直接报错不回退（不支持 `%check`、VLA 与非输出副作用） |
 
-- **200 条语句不会带来明显编译延迟。** 每次调用的固定开销（进程启动、预处理十余个
-  标准头文件与运行时代码、链接可执行文件）远大于编译几百行普通 C 代码本身的开销；
-  即使累积到 1000 条语句，耗时也基本平稳。
-- **推荐使用 FTLC：** 单进程直出机器码可将单次交互总耗时控制在约 **30 ms** 左右
-  （约为 GCC / Clang 的一半），交互体验接近即时响应。
-- **真正可能拖慢重放的不是语句数量，而是重放中的运行时开销：** 如果历史语句包含
-  耗时很长的循环或重复 I/O，可改用 `--resident` 模式（配合 Clang 或 GCC）将状态
-  保留在常驻进程中。
-
-纯编译耗时拆分、策略缓存优化数据及本地复现命令请参阅 **[PERFORMANCE.md](PERFORMANCE.md)**。
-
-## 运行模式与文档
-
-`c-shell` 默认运行在**重放模式**（`ftlc` → `clang` → `gcc`，支持 `%check`、VLA
-与标准输入录制重放）。如需将变量状态保留在常驻进程中，可传入 `--resident` 启用
-实验性的**常驻模式（Step-DLL）**——每步编译为共享库动态加载，自动跳过 FTLC 并
-使用 Clang 或 GCC（不支持 `%check`、VLA 与非输出副作用）。
+### 相关文档
 
 | 文档 | 内容 |
 | --- | --- |
 | **[COMMANDS.zh-CN.md](COMMANDS.zh-CN.md)**（[English](COMMANDS.md)） | 完整 `%` 命令详解、多行续行、重复声明、补全与 `--web` |
-| **[PERFORMANCE.md](PERFORMANCE.md)** | FTLC / GCC / Clang 在 0–1000 条语句下的重放性能与策略缓存实测 |
-| **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)** | 重放模型、stdin tape、`_Generic` 值打印、诊断映射与能力缓存 |
+| **[PERFORMANCE.md](PERFORMANCE.md)** | 重放（FTLC/GCC/Clang）与 `--resident`（`clang-repl`）在 0–1000 条语句下的性能对比、冷启动、重计算循环与策略缓存实测 |
+| **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)** | 重放模型、`clang-repl` 增量常驻后端、stdin tape、`_Generic` 值打印与缓存 |
 | **[LIMITATIONS.md](LIMITATIONS.md)** | 安全边界、标准输入范围、值打印与常驻模式限制 |
-| **[DESIGN.md](DESIGN.md)** | 架构决策、常驻模式设计与开发注意事项 |
+| **[DESIGN.md](DESIGN.md)** | 架构决策、`clang-repl` 常驻设计与开发注意事项 |
 
 ## 开发
 

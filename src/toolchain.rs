@@ -16,7 +16,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Successful capability probes remain valid until the compiler, relevant
 /// environment, requested standard, c-shell version, or this TTL changes.
 const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const CACHE_SCHEMA: &str = "toolchain-v5";
+const CACHE_SCHEMA: &str = "toolchain-v6";
 
 /// `.output()` with a deadline; `None` covers spawn failure and timeout
 /// alike — for a probe those are the same answer.
@@ -25,17 +25,16 @@ fn probe_output(cmd: &mut Command) -> Option<proc::Captured> {
     cap.status.is_some().then_some(cap)
 }
 
-/// Supported compiler families: FTLC (default), Clang, and GNU GCC.
-/// All three accept GNU-style core flags (`-std=`, `-Wall`, `-Wextra`, `-x c`,
-/// `-o`), with minor dialect differences handled in `compile_args` and
-/// resident-mode capability checks. Version numbers are deliberately not part
-/// of this: capabilities are probed by trial compile, never derived from a
-/// version string.
+/// Supported compiler families: FTLC (default), Clang, and GNU GCC for replay
+/// mode, plus LLVM `clang-repl` as the incremental backend for `--resident`.
+/// Version numbers are deliberately not part of this: capabilities are probed
+/// by trial execution, never derived from a version string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
     Ftlc,
     Clang,
     Gnu,
+    ClangRepl,
 }
 
 #[derive(Clone, Debug)]
@@ -102,12 +101,57 @@ fn parse_std_probe(out: &str) -> Option<String> {
     Some(format!("{prefix}{n}"))
 }
 
-/// Candidate compiler names, most preferred first: FTLC is the default on
-/// every platform, falling back to Clang and then GCC when unavailable.
+/// Same probe compiled inside an incremental `clang-repl` `#include` unit.
+const CLANG_REPL_VERSION_PROBE: &str = r#"#include <stdio.h>
+__attribute__((constructor)) static void cs_probe_std(void) {
+    long v = 0;
+#ifdef __STDC_VERSION__
+    v = (long)__STDC_VERSION__;
+#endif
+    int gnu = 1;
+#ifdef __STRICT_ANSI__
+    gnu = 0;
+#endif
+    printf("%ld %d\n", v, gnu);
+    fflush(stdout);
+}
+"#;
+
+/// Exercise the C features used by the value-printer runtime inside
+/// `clang-repl` (`--Xcc=-xc`) rather than `_Generic` alone.
+const CLANG_REPL_VALUE_PRINTER_PROBE: &str = r#"#include <stdio.h>
+static inline int cs_probe(_Bool v) { return v ? 1 : 0; }
+__attribute__((constructor)) static void cs_probe_printer(void) {
+    int (*p)(_Bool) = _Generic(1, int: cs_probe, default: cs_probe);
+    if (p(1) == 1) {
+        puts("CS_PROBE_OK");
+        fflush(stdout);
+    }
+}
+"#;
+
+/// Format a `#include "..."` directive with forward slashes so Clang on
+/// Windows does not interpret path separators as escape sequences.
+pub(crate) fn include_directive(path: &Path) -> String {
+    let normalized = path.display().to_string().replace('\\', "/");
+    let escaped = normalized.replace('"', "\\\"");
+    format!("#include \"{escaped}\"")
+}
+
+/// Candidate compiler names for replay mode, most preferred first: FTLC is the
+/// default on every platform, falling back to Clang and then GCC when
+/// unavailable.
 #[cfg(windows)]
 const CANDIDATES: &[&str] = &["ftlc.exe", "ftlc", "clang.exe", "clang", "gcc.exe", "gcc"];
 #[cfg(not(windows))]
 const CANDIDATES: &[&str] = &["ftlc", "clang", "gcc"];
+
+/// Candidate names for `--resident` mode: strictly `clang-repl`, never falling
+/// back to another compiler.
+#[cfg(windows)]
+const RESIDENT_CANDIDATES: &[&str] = &["clang-repl.exe", "clang-repl"];
+#[cfg(not(windows))]
+const RESIDENT_CANDIDATES: &[&str] = &["clang-repl"];
 
 fn family_of(banner: &str) -> Family {
     // Never trust the executable's name for compiler identity. Apple's Command
@@ -224,6 +268,7 @@ fn load_cached(
         "ftlc" => Family::Ftlc,
         "clang" => Family::Clang,
         "gnu" => Family::Gnu,
+        "clang-repl" => Family::ClangRepl,
         _ => return None,
     };
     let version = hex_decode(lines.next()?)?;
@@ -259,6 +304,7 @@ fn store_cached(tc: &Toolchain, requested_std: Option<&str>, require_resident: b
         Family::Ftlc => "ftlc",
         Family::Clang => "clang",
         Family::Gnu => "gnu",
+        Family::ClangRepl => "clang-repl",
     };
     let default_std = tc
         .default_std
@@ -303,25 +349,184 @@ fn banner_of(path: &Path) -> Result<String> {
     Ok(e)
 }
 
+fn clang_repl_banner_of(path: &Path) -> Result<String> {
+    let mut cmd = Command::new(path);
+    cmd.arg("--version");
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(parent);
+    }
+    let out =
+        probe_output(&mut cmd).with_context(|| format!("failed to run {}", path.display()))?;
+    if !out.status.is_some_and(|st| st.success()) {
+        bail!("{} failed --version", path.display());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or("");
+    let second = lines.next();
+    if first.is_empty() {
+        bail!("{} produced no version output", path.display());
+    }
+    if first.to_ascii_lowercase().contains("clang-repl") {
+        Ok(first.to_string())
+    } else if let Some(ver) = second.filter(|line| line.to_ascii_lowercase().contains("llvm")) {
+        Ok(format!("clang-repl ({ver})"))
+    } else {
+        Ok(format!("clang-repl ({first})"))
+    }
+}
+
+fn clang_repl_probe_run(path: &Path, args: &[String], body: &str) -> Option<String> {
+    let dir = tempfile::tempdir().ok()?;
+    let src = dir.path().join("probe.c");
+    std::fs::write(&src, body).ok()?;
+    let mut cmd = Command::new(path);
+    cmd.current_dir(dir.path())
+        .env("LLVM_DISABLE_SYMBOLIZATION", "1")
+        .args(args);
+    let script = format!("{}\n%quit\n", include_directive(&src));
+    let cap = proc::run_with_input(&mut cmd, PROBE_TIMEOUT, script.as_bytes()).ok()?;
+    if !cap.status.is_some_and(|st| st.success()) {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&cap.stderr);
+    if stderr.contains("error:") {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&cap.stdout).into_owned())
+}
+
 impl Toolchain {
     /// Resolve a compiler for replay mode: explicit choice, then `$CC`, then
     /// PATH (`ftlc`, `clang`, `gcc`).
     pub fn detect(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
-        Self::detect_with_mode(explicit, std, false)
+        Self::detect_replay(explicit, std)
     }
 
-    /// Resolve a compiler capable of building shared libraries for `--resident`
-    /// mode. FTLC writes static executables only, so automatic detection skips
-    /// it and falls back to Clang or GCC.
+    /// Resolve `clang-repl` for `--resident` mode. Never falls back to `gcc`,
+    /// `clang`, `ftlc`, or any other compiler.
     pub fn detect_for_resident(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
-        Self::detect_with_mode(explicit, std, true)
+        let mut tried: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut push_unique = |name: String| {
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name);
+            }
+        };
+        if let Some(e) = explicit {
+            push_unique(e.to_string());
+            #[cfg(windows)]
+            if !e.to_ascii_lowercase().ends_with(".exe") {
+                push_unique(format!("{e}.exe"));
+            }
+        } else {
+            for candidate in RESIDENT_CANDIDATES {
+                push_unique((*candidate).to_string());
+            }
+        }
+
+        #[cfg(windows)]
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        #[cfg(not(windows))]
+        let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for name in names {
+            let path = match which::which(&name) {
+                Ok(p) => p,
+                Err(e) => {
+                    if explicit.is_some() {
+                        tried.push(format!("{name} ({e})"));
+                    } else {
+                        tried.push(name);
+                    }
+                    continue;
+                }
+            };
+            #[cfg(windows)]
+            let seen_key = path.to_string_lossy().to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let seen_key = path.clone();
+            if !seen_paths.insert(seen_key) {
+                continue;
+            }
+            if let Some(tc) = load_cached(&path, std, true)
+                && tc.family == Family::ClangRepl
+            {
+                return Ok(tc);
+            }
+            let version = match clang_repl_banner_of(&path) {
+                Ok(v) => v,
+                Err(e) => {
+                    tried.push(format!("{} ({e:#})", path.display()));
+                    continue;
+                }
+            };
+            let base_args = vec!["--Xcc=-xc".to_string()];
+            let Some(out) = clang_repl_probe_run(&path, &base_args, CLANG_REPL_VERSION_PROBE)
+            else {
+                tried.push(i18n::text_with(
+                    "compiler-resident-requires-clang-repl",
+                    &[("path", path.display().to_string())],
+                ));
+                continue;
+            };
+            let Some(default_std) = parse_std_probe(&out) else {
+                tried.push(i18n::text_with(
+                    "compiler-resident-requires-clang-repl",
+                    &[("path", path.display().to_string())],
+                ));
+                continue;
+            };
+            let mut tc = Toolchain {
+                path,
+                family: Family::ClangRepl,
+                version,
+                std: String::new(),
+                default_std: Some(default_std),
+                auto_std: false,
+            };
+            if let Some(s) = std {
+                let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={s}")];
+                if clang_repl_probe_run(&tc.path, &args, CLANG_REPL_VERSION_PROBE).is_some() {
+                    tc.std = s.to_string();
+                } else {
+                    tried.push(i18n::text_with(
+                        "compiler-standard-unsupported",
+                        &[
+                            ("path", tc.path.display().to_string()),
+                            ("standard", s.to_string()),
+                        ],
+                    ));
+                    continue;
+                }
+            }
+            if tc.std.is_empty() && !tc.clang_repl_value_printer_ok() {
+                for cand in ["c17", "c11"] {
+                    let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={cand}")];
+                    if clang_repl_probe_run(&tc.path, &args, CLANG_REPL_VERSION_PROBE).is_some() {
+                        tc.std = cand.to_string();
+                        tc.auto_std = true;
+                        break;
+                    }
+                }
+            }
+            if !tc.clang_repl_value_printer_ok() {
+                tried.push(i18n::text_with(
+                    "compiler-printer-unsupported",
+                    &[("path", tc.path.display().to_string())],
+                ));
+                continue;
+            }
+            store_cached(&tc, std, true);
+            return Ok(tc);
+        }
+
+        bail!(i18n::text_with(
+            "compiler-resident-not-found",
+            &[("tried", tried.join(", "))],
+        ))
     }
 
-    fn detect_with_mode(
-        explicit: Option<&str>,
-        std: Option<&str>,
-        require_resident: bool,
-    ) -> Result<Self> {
+    fn detect_replay(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
         let mut tried: Vec<String> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut push_unique = |name: String| {
@@ -375,7 +580,7 @@ impl Toolchain {
             if !seen_paths.insert(seen_key) {
                 continue;
             }
-            if let Some(tc) = load_cached(&path, std, require_resident) {
+            if let Some(tc) = load_cached(&path, std, false) {
                 return Ok(tc);
             }
             let banner = match banner_of(&path) {
@@ -386,13 +591,6 @@ impl Toolchain {
                 }
             };
             let family = family_of(&banner);
-            if require_resident && family == Family::Ftlc {
-                tried.push(i18n::text_with(
-                    "compiler-resident-ftlc-unsupported",
-                    &[("path", path.display().to_string())],
-                ));
-                continue;
-            }
             let mut tc = Toolchain {
                 path,
                 family,
@@ -450,14 +648,7 @@ impl Toolchain {
                 ));
                 continue;
             }
-            if require_resident && !tc.supports_resident() {
-                tried.push(i18n::text_with(
-                    "compiler-resident-unsupported",
-                    &[("path", tc.path.display().to_string())],
-                ));
-                continue;
-            }
-            store_cached(&tc, std, require_resident);
+            store_cached(&tc, std, false);
             return Ok(tc);
         }
 
@@ -472,18 +663,33 @@ impl Toolchain {
         ))
     }
 
-    fn supports_resident(&self) -> bool {
-        if self.family == Family::Ftlc {
-            return false;
+    /// Driver arguments for spawning `clang-repl` in C mode with c-shell's
+    /// warning and VLA diagnostics enabled.
+    pub fn clang_repl_args(&self) -> Vec<String> {
+        let mut args = vec!["--Xcc=-xc".to_string()];
+        if !self.std.is_empty() {
+            args.push(format!("--Xcc=-std={}", self.std));
         }
-        #[cfg(any(unix, windows))]
-        {
-            crate::eval::resident::probe_shared_library(self, PROBE_TIMEOUT)
+        for flag in [
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused",
+            "-Wno-unused-parameter",
+            "-fno-diagnostics-color",
+            "-Werror=vla",
+        ] {
+            args.push(format!("--Xcc={flag}"));
         }
-        #[cfg(not(any(unix, windows)))]
-        {
-            false
-        }
+        args
+    }
+
+    fn clang_repl_value_printer_ok(&self) -> bool {
+        clang_repl_probe_run(
+            &self.path,
+            &self.clang_repl_args(),
+            CLANG_REPL_VALUE_PRINTER_PROBE,
+        )
+        .is_some_and(|out| out.contains("CS_PROBE_OK"))
     }
 
     /// Render the argv for compiling `src` to `exe`.

@@ -38,7 +38,7 @@ wait-timeout = "0.2"
 tungstenite = "0.29"
 
 [target.'cfg(any(unix, windows))'.dependencies]
-# Declaration analysis for the resident (Step-DLL) backend.
+# Declaration analysis and variable binding for the clang-repl resident backend.
 tree-sitter = "0.27.1"
 tree-sitter-c = "0.24.2"
 
@@ -54,8 +54,6 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Console",
   "Win32_System_Pipes",
   "Win32_Storage_FileSystem",
-  "Win32_System_IO",
-  "Win32_System_LibraryLoader",
   "Win32_System_Diagnostics_Debug",
 ] }
 

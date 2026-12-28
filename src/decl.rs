@@ -1,9 +1,9 @@
-//! Declaration analysis for the resident (Step-DLL) backend.
+//! Declaration analysis for the `clang-repl` resident backend.
 //!
-//! The resident runner keeps every session variable in a heap slot and reaches
-//! it from later steps through a pointer such as `(*cs_p3)`. To declare
-//! `cs_p3` with the right type without ever reconstructing that type, the
-//! declarator is reused: replacing its identifier with `(*cs_p3)` turns
+//! Resident mode keeps every session variable in a heap slot (`cs_slot[k]`)
+//! and reaches it from later steps through a pointer such as `(*cs_p3)`. To
+//! declare `cs_p3` with the right type without ever reconstructing that type,
+//! the declarator is reused: replacing its identifier with `(*cs_p3)` turns
 //! `int a[5]` into `int (*cs_p3)[5]` and `int (*fp)(double)` into
 //! `int (*(*cs_p3))(double)`. A real C parser is therefore needed only to find
 //! declarators, their names, and what kind of top-level construct an input is.

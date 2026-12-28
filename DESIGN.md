@@ -19,7 +19,7 @@ Linux FTLC requires UBSan.
 
 | Module | Responsibility |
 |---|---|
-| `toolchain.rs` | compiler detection (`ftlc` → `clang` → `gcc`), cached capability probing, family flags, default-std detection, `_Generic` and resident shared-library probes |
+| `toolchain.rs` | replay compiler detection (`ftlc` → `clang` → `gcc`), strict `clang-repl` detection for `--resident` (no fallback), cached capability probing, family flags, default-std and `_Generic` probes |
 | `eval.rs` | trial-compile classification/rebinding, compile, run with timeout, crash diagnosis |
 | `editor.rs` | reedline integration: syntect highlighting, completion menu, multi-line validation, prompt |
 | `main.rs` | CLI, REPL, `-e`, redirected and piped-input modes |
@@ -346,8 +346,8 @@ The `_Generic` gate (`value_printer_ok`) compiles with the full `compile_args`
 vector (including FTLC's `--all-warnings`, `-fno-diagnostics-color`, and Unix
 `-lm`) so flag incompatibilities fail at detection time instead of on `In [1]`.
 Successful results are cached for seven days under a key covering the invoked
-path, canonical target metadata, requested standard, resident shared-library
-requirement, c-shell version, and relevant environment variables (including
+path, canonical target metadata, requested standard, resident `clang-repl` mode,
+c-shell version, and relevant environment variables (including
 `FTLC_REQUIRE_LEVEL`). Any mismatch, expiry or malformed cache entry falls back
 to the real probes; cache I/O is best effort and can never prevent startup.
 
@@ -404,110 +404,90 @@ fast, which means its answers describe tcc. c-shell's differentiator is the
 user-selected compiler, so its long-term performance plan cannot require
 replacing that compiler.
 
-### Chosen architecture: journaled resident runner
+### Chosen architecture: `clang-repl` incremental resident backend
 
 **Status: implemented as the opt-in `--resident` backend (Unix and Windows).** See
-`src/eval/resident.rs` (runner, step assembly, recovery) and `src/decl.rs`
-(tree-sitter-c declaration analysis). Deviations from the sketch below:
+`src/eval/resident.rs` (`clang-repl` transport, step assembly, recovery),
+`src/eval/resident/bindings.rs` (in-memory user-macro expansion and AST slot
+binding), and `src/decl.rs` (`tree-sitter-c` declaration analysis).
 
-- tree-sitter finds declarators, classifies inputs and resolves variable references
-  in the compiler's preprocessed step source, respecting local scopes and struct
-  members. Preprocessing before binding also handles references inside macros.
-  This requires a separate compiler invocation before compilation/linking. A variable's
-  type is never rebuilt: the declarator's identifier is replaced by `(*cs_pN)`,
-  which declares a pointer to exactly that type (`int a[5]` becomes
-  `int (*cs_pN)[5]`, `int (*fp)(double)` becomes `int (*(*cs_pN))(double)`).
-  `int a[] = {…}` reports its element count back through `M_DIM`.
-- Storage is allocated before each initializer runs. References to the declared
-  object and earlier declarators use their persistent addresses; the initialized
-  value is then copied into that storage. Inferred array bounds use unevaluated
-  `sizeof` compound literals, so initializer side effects run only once.
-- Each function definition gets a unique symbol (`cs_fn_f_7`) and a macro maps
-  `f` to it. Unix loads steps with `RTLD_GLOBAL`; Windows exports those symbols
-  and links subsequent steps against the corresponding DLL import libraries.
-  Redefinition is therefore just a new binding.
-- The runner is `c-shell` itself (`C_SHELL_RUNNER=1`). Unix uses fd 3/4 for
-  commands and replies; Windows uses an stdin pipe and a separate named reply
-  pipe. Program output keeps the existing marker protocol.
-- Replay survives only as recovery: after a crash, timeout or interrupt the
-  runner restarts and the journal of successful steps is loaded again.
-  Output overflow also rejects the input and restores the journaled state.
-- Variable-length arrays are disabled (`-Werror=vla`); a type used by live
-  variables or functions cannot be redefined until `%reset`.
-- `%type`, `%bits`, `%utf*`, `%time` and `%timeit` are steps too: probes run
-  read-only against the live slots and nothing is journaled; `%timeit` passes
-  its loop count through the reserved last slot and mutates live state.
-- Only output is allowed (`lex::blocked_resident_calls`): input reads and
-  calls that change files, processes or the environment are refused before
-  compiling. That is what makes journal recovery safe without a stdin tape.
-- Changing `%cc` clears the resident session so one session uses one compiler
-  and, on Windows, one C runtime. Each Windows step exports a flush helper that
-  runs in the same C runtime as the step. Resident detection (`detect_for_resident`)
-  skips FTLC (which writes static executables without shared libraries) and
-  verifies shared-library linking (`probe_shared_library`) with the exact
-  platform flags before accepting a compiler; explicit `--cc ftlc` or `%cc ftlc`
-  in resident mode fails cleanly without clearing an active session.
-- `%check` is unavailable in resident mode. It is rejected before backend
-  detection, because the replay-based instrumented evaluator cannot inspect
-  the resident runner's live state.
+Why `clang-repl` directly instead of the earlier Step-DLL (`dlopen`/`LoadLibrary`)
+prototype:
+- Startup parses the standard-header and `_Generic` value-printing prelude once
+  (`~25 ms`), after which each incremental step compiles and executes in
+  `~2–3 ms` without spawning external compiler/linker processes or dynamic
+  libraries.
+- `--resident` requires `clang-repl` explicitly (`detect_for_resident` checks
+  only `clang-repl` or an explicit `--cc <path-to-clang-repl>`, with **no
+  fallback** to `gcc`/`clang`/`ftlc`). Replay mode remains compiler-agnostic
+  (`ftlc` → `clang` → `gcc`).
 
-The key import is evcxr's move: share state by *parameter passing*, not
-through the linker. Slots are accessed through typed pointers, with user variable
-references rewritten to lvalue dereferences:
+Key implementation details for driving `clang-repl --Xcc=-xc` cleanly in C mode:
+- **File-based incremental steps + constructor execution:** `clang-repl` reads
+  one line per incremental unit, so multiline inputs and preprocessor blocks
+  must be loaded via `#include "<temp_dir>/step_N.c"`. Each step wraps its body
+  in `__attribute__((constructor)) static void cs_step_N(void)` surrounded by
+  `CS_MARK(CS_M_NEW)` and `CS_MARK(CS_M_DONE)`: if compilation fails, the
+  constructor never runs and `clang-repl` rolls back declarations while
+  emitting exact `<step_N.c>:line:col` diagnostics.
+- **Deterministic dual-stream sync sentinel:** every step is followed by
+  `cs_sync(id);`, which writes `M_SYNC<id>` to both `stdout` and `stderr` and
+  flushes both streams. Seeing `M_NEW` before `M_SYNC` separates compile
+  warnings (before `M_NEW`) from runtime stdout/stderr (between `M_NEW` and
+  `M_DONE`); missing `M_NEW` proves a compile error.
+- **External linkage for cross-TU state:** globals shared across incremental
+  modules (`void *cs_slot[65536]`, `cs_time_once_*`, `cs_aggregate_depth`,
+  `cs_sync`) must have external linkage rather than `static`.
+- **Crash signal hygiene:** `LLVM_DISABLE_SYMBOLIZATION=1` plus resetting
+  `SIGSEGV`/`SIGABRT`/`SIGFPE`/`SIGILL`/`SIGBUS` to `SIG_DFL` in the prelude
+  constructor (and `SetErrorMode` on Windows) prevents LLVM's crash handler
+  from symbolizing `libLLVM.so` for seconds on user faults.
+- **Variable slots, shadowing, and user macros:** C file scope forbids dynamic
+  initializers (`int y = x + 1;`) and shadowing redeclarations (`int x` then
+  `double x`). `decl.rs` + `bindings.rs` keep variables in heap slots
+  (`cs_slot[k]`) bound through typed local pointers (`(*cs_pK)`), expanding
+  user-defined `#define` macros in memory before AST binding so macros like
+  `#define INCREMENT() (++x)` respect local scopes and struct members without
+  calling `clang -E`.
+- **Functions, types, and macro rollback:** functions compile under unique
+  symbols (`cs_fn_f_7`) bound via `#define f cs_fn_f_7`; if a step fails Sema,
+  any `#define` directives emitted in that step are rolled back explicitly so
+  macros never leak across failed steps. New aggregate types refresh `_Generic`
+  printers incrementally via `#undef`/`#define CS_AGG_*`; redefining an unused
+  type restarts `clang-repl` without the old item, while busy types still
+  referenced by live definitions are rejected until `%reset`.
+- **Probes, `%time`, and `%timeit`:** `%type`, `%bits`, and `%utf*` execute as
+  non-journaled constructor probes against live slots; `%time` uses the
+  prelude's shared timer; `%timeit` defines `void cs_timeit_N(uint64_t loops)`
+  once and calls `cs_timeit_N(countULL);` directly for every round without
+  recompiling.
+- **Recovery and side-effect guard:** crashes, timeouts, interrupts, and >8 MiB
+  output overflows terminate `clang-repl`, restart it, and silently replay the
+  journal of committed step files. Only output is allowed
+  (`lex::blocked_resident_calls`), keeping journal recovery safe.
+- **Compiler/standard switching & `%check`:** `%cc` in resident mode accepts
+  only another working `clang-repl` binary (clearing the session on switch) and
+  rejects other compilers without clearing state. `%std` restarts `clang-repl`
+  under the new `--Xcc=-std=...` and replays the journal (clearing only if the
+  new standard rejects retained steps). `%check` remains replay-only.
 
-```c
-CS_EXPORT void cs_step(void **cs_slot) {
-    int *cs_p0 = cs_slot[0];
-    int (*cs_p1)[5] = cs_slot[1];
-    /* Input: x += arr[0]; */
-    (*cs_p0) += (*cs_p1)[0];
-}
+```
+c-shell (Rust) ──pipe──> clang-repl --Xcc=-xc (prelude once + cs_slot[] + ORC JIT)
+     │            per input: #include step_N.c (constructor) + cs_sync(id);
+     └── journal of step files = crash/timeout/type-replacement recovery
 ```
 
-```
-c-shell (Rust) ──pipe──> runner child (slot table + the user's heap/files)
-     │            per input: compile one small TU → dlopen/LoadLibrary → cs_step()
-     └── journal (today's session.rs) = crash recovery + %save/%load
-```
-
-- Each step exports a c-shell entry symbol and imports no symbols from the
-  Rust runner. Windows also exports a CRT flush helper and defined functions;
-  later steps link those functions through import libraries.
-- `&x` is stable across inputs, and heap allocations can survive in
-  the runner process. Per-input
-  compilation no longer includes the accumulated statement journal. On
-  Windows, every step DLL must share one C runtime; separate runtime
-  instances would make allocation and `FILE*` ownership unsafe across DLL
-  boundaries. Compilation is still not strictly constant while
-  shared declarations and recompiled session function definitions continue
-  to grow.
-- **Replay is demoted, not deleted: it becomes a best-effort recovery layer.**
-  After a runner crash, the journal can reconstruct in-process state, and
-  recorded stdin can make prior reads repeatable. It cannot roll back or
-  safely reproduce arbitrary external effects such as file writes, network
-  operations, time or interactions with other processes; recovery must warn
-  about that limitation rather than promise exactly-once execution.
-- Redeclaration can become a Python-style rebind (`int x` then `double x` =
-  new slot).
-- Cost: tree-sitter-c lands on the critical path; the hard 20% is
-  constructing the one-more-indirection type spelling for gnarly declarators
-  (function pointers, arrays).
-
-Three traps already identified for that design:
-
-1. **Never unload a step library.** String literals live in its `.rodata`,
-   and function pointers taken earlier point into old step code; unloading
-   dangles them.
-2. **`static` locals in session functions split state**: function definitions
-   are recompiled into every step TU, so each step gets its own copy. Rare;
-   warn when detected.
-3. **VLAs cannot persist** (size unknown at compile time — no slot for them);
-   block-scope ones that die within a step are unaffected.
-
-Possible staging after the common-read stdin tape: broader stream support
-and journal polish → declaration parsing (first used for better
-classification, exact aliases and declarator-aware rewrites) → a slot-runner
-hot path, feature-gated alongside replay. These remain design proposals.
+- `&x` is stable across inputs, heap allocations and `static` locals inside
+  defined functions survive in the `clang-repl` process, and per-input
+  compilation no longer reparses the standard headers or accumulated statements.
+- **Replay is demoted to a recovery layer:** after a crash, timeout, interrupt,
+  or output overflow, `clang-repl` restarts and silently replays the committed
+  step journal. Because `lex::blocked_resident_calls` allows only output,
+  recovery cannot repeat file or process mutations.
+- Redeclaration acts as a shadowing rebind (`int x` then `double x` allocates
+  a fresh slot while earlier pointers keep pointing at the old slot).
+- `tree-sitter-c` handles declarator analysis and AST variable binding without
+  rebuilding complex C type spellings or calling an external preprocessor.
 
 References: [crepl](https://l-m.dev/cs/crepl/)
 ([source](https://github.com/l1mey112/crepl)),

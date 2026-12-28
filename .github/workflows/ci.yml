@@ -65,7 +65,7 @@ jobs:
 
       - name: Install Linux compilers and sanitizer runtimes
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y gcc clang libclang-rt-dev
+        run: sudo apt-get update && sudo apt-get install -y gcc clang clang-tools libclang-rt-dev
 
       - name: Install FTLC
         if: matrix.ftlc
@@ -81,7 +81,7 @@ jobs:
       - name: Show detected C compilers
         shell: bash
         run: |
-          for c in ftlc clang gcc; do
+          for c in ftlc clang gcc clang-repl; do
             command -v "$c" >/dev/null 2>&1 && echo "$c -> $(command -v "$c")" || true
           done
 
