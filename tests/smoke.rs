@@ -3835,4 +3835,18 @@ fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
     );
     let start = terminal.evaluate("sign(-5)", "Out[6]: -1");
     terminal.prompt(start, 7);
+
+    // 4. Bracketed paste preserves custom indentation and trailing `}` without
+    //    auto-pairing extra braces or adding staircase indentation.
+    let start = terminal.transcript.len();
+    terminal.send(b"\x1b[200~int pasted(int x) {\r    return x + 1; }\x1b[201~\r");
+    terminal.until(start, "(added at file scope)");
+    terminal.prompt(start, 8);
+    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    assert!(
+        rendered.contains("In [7]: int pasted(int x) {\n            return x + 1; }"),
+        "bracketed paste altered indentation or braces:\n{rendered}"
+    );
+    let start = terminal.evaluate("pasted(41)", "Out[8]: 42");
+    terminal.prompt(start, 9);
 }

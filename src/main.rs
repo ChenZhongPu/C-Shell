@@ -364,7 +364,8 @@ fn main() -> Result<std::process::ExitCode> {
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
         .with_edit_mode(Box::new(edit_mode))
         .with_history(Box::new(reedline::FileBackedHistory::new(1000)?))
-        .with_ansi_colors(color);
+        .with_ansi_colors(color)
+        .use_bracketed_paste(true);
 
     let mut edit_buffer: Option<String> = None;
     let mut vocabulary_revision = session.revision();
