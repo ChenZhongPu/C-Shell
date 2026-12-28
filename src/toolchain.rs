@@ -16,7 +16,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Successful capability probes remain valid until the compiler, relevant
 /// environment, requested standard, c-shell version, or this TTL changes.
 const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const CACHE_SCHEMA: &str = "toolchain-v4";
+const CACHE_SCHEMA: &str = "toolchain-v5";
 
 /// `.output()` with a deadline; `None` covers spawn failure and timeout
 /// alike — for a probe those are the same answer.
@@ -25,15 +25,17 @@ fn probe_output(cmd: &mut Command) -> Option<proc::Captured> {
     cap.status.is_some().then_some(cap)
 }
 
-/// Which driver lineage a compiler belongs to. Both currently share the GNU
-/// flag dialect; the distinction is recorded in the capability cache rather
-/// than used to choose flags. Version numbers are deliberately not part of
-/// this: capabilities are probed by trial compile, never derived from a
+/// Supported compiler families: FTLC (default), Clang, and GNU GCC.
+/// All three accept GNU-style core flags (`-std=`, `-Wall`, `-Wextra`, `-x c`,
+/// `-o`), with minor dialect differences handled in `compile_args` and
+/// resident-mode capability checks. Version numbers are deliberately not part
+/// of this: capabilities are probed by trial compile, never derived from a
 /// version string.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
-    Gnu,
+    Ftlc,
     Clang,
+    Gnu,
 }
 
 #[derive(Clone, Debug)]
@@ -100,20 +102,28 @@ fn parse_std_probe(out: &str) -> Option<String> {
     Some(format!("{prefix}{n}"))
 }
 
-/// Candidate compiler names, most preferred first. On Windows, WinLibs GCC
-/// (or another MinGW-w64 GCC) is the supported toolchain; `cc` is rarely
-/// present but costs nothing to try.
+/// Candidate compiler names, most preferred first: FTLC is the default on
+/// every platform, falling back to Clang and then GCC when unavailable.
 #[cfg(windows)]
-const CANDIDATES: &[&str] = &["gcc.exe", "gcc", "clang.exe", "clang", "cc.exe", "cc"];
+const CANDIDATES: &[&str] = &["ftlc.exe", "ftlc", "clang.exe", "clang", "gcc.exe", "gcc"];
 #[cfg(not(windows))]
-const CANDIDATES: &[&str] = &["cc", "gcc", "clang"];
+const CANDIDATES: &[&str] = &["ftlc", "clang", "gcc"];
 
 fn family_of(banner: &str) -> Family {
-    // Never trust the executable's name for gcc-vs-clang. Apple's Command
+    // Never trust the executable's name for compiler identity. Apple's Command
     // Line Tools may expose /usr/bin/gcc as an Apple Clang driver, while a
     // separately installed GNU GCC is genuine GCC; the banner distinguishes
-    // them without making assumptions from the filename.
-    if banner.to_ascii_lowercase().contains("clang") {
+    // FTLC, Clang, and GCC without making assumptions from the filename.
+    let lower = banner.to_ascii_lowercase();
+    if lower.starts_with("ftlc")
+        && lower
+            .as_bytes()
+            .get(4)
+            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'-' | b'.'))
+    {
+        return Family::Ftlc;
+    }
+    if lower.contains("clang") {
         return Family::Clang;
     }
     Family::Gnu
@@ -132,11 +142,14 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 /// Fingerprint everything that can reasonably change a probe's answer.
-/// Compiler metadata catches upgrades in place; the selected environment
-/// variables cover driver lookup, headers, libraries and platform SDKs.
-fn cache_key(path: &Path, requested_std: Option<&str>) -> Option<u64> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let meta = std::fs::metadata(&path).ok()?;
+/// Both the invoked path and canonical target metadata are hashed: multicall
+/// wrappers (such as ccache masquerade symlinks) share one target binary while
+/// selecting different compilers by argv[0], and metadata catches upgrades in
+/// place. The selected environment variables cover driver lookup, headers,
+/// libraries and platform SDKs.
+fn cache_key(path: &Path, requested_std: Option<&str>, require_resident: bool) -> Option<u64> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = std::fs::metadata(&canonical).ok()?;
     let modified = meta
         .modified()
         .ok()?
@@ -146,9 +159,11 @@ fn cache_key(path: &Path, requested_std: Option<&str>) -> Option<u64> {
     CACHE_SCHEMA.hash(&mut h);
     env!("CARGO_PKG_VERSION").hash(&mut h);
     path.hash(&mut h);
+    canonical.hash(&mut h);
     meta.len().hash(&mut h);
     modified.as_nanos().hash(&mut h);
     requested_std.hash(&mut h);
+    require_resident.hash(&mut h);
     for name in [
         "PATH",
         "INCLUDE",
@@ -161,6 +176,7 @@ fn cache_key(path: &Path, requested_std: Option<&str>) -> Option<u64> {
         "DEVELOPER_DIR",
         "GCC_EXEC_PREFIX",
         "COMPILER_PATH",
+        "FTLC_REQUIRE_LEVEL",
     ] {
         name.hash(&mut h);
         std::env::var_os(name).hash(&mut h);
@@ -183,8 +199,12 @@ fn hex_decode(s: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn load_cached(path: &Path, requested_std: Option<&str>) -> Option<Toolchain> {
-    let key = cache_key(path, requested_std)?;
+fn load_cached(
+    path: &Path,
+    requested_std: Option<&str>,
+    require_resident: bool,
+) -> Option<Toolchain> {
+    let key = cache_key(path, requested_std, require_resident)?;
     let file = cache_dir()?.join(format!("{key:016x}.cache"));
     let age = std::fs::metadata(&file)
         .ok()?
@@ -201,8 +221,9 @@ fn load_cached(path: &Path, requested_std: Option<&str>) -> Option<Toolchain> {
         return None;
     }
     let family = match lines.next()? {
-        "gnu" => Family::Gnu,
+        "ftlc" => Family::Ftlc,
         "clang" => Family::Clang,
+        "gnu" => Family::Gnu,
         _ => return None,
     };
     let version = hex_decode(lines.next()?)?;
@@ -226,8 +247,8 @@ fn load_cached(path: &Path, requested_std: Option<&str>) -> Option<Toolchain> {
     })
 }
 
-fn store_cached(tc: &Toolchain, requested_std: Option<&str>) {
-    let Some(key) = cache_key(&tc.path, requested_std) else {
+fn store_cached(tc: &Toolchain, requested_std: Option<&str>, require_resident: bool) {
+    let Some(key) = cache_key(&tc.path, requested_std, require_resident) else {
         return;
     };
     let Some(dir) = cache_dir() else { return };
@@ -235,8 +256,9 @@ fn store_cached(tc: &Toolchain, requested_std: Option<&str>) {
         return;
     }
     let family = match tc.family {
-        Family::Gnu => "gnu",
+        Family::Ftlc => "ftlc",
         Family::Clang => "clang",
+        Family::Gnu => "gnu",
     };
     let default_std = tc
         .default_std
@@ -282,27 +304,58 @@ fn banner_of(path: &Path) -> Result<String> {
 }
 
 impl Toolchain {
-    /// Resolve a compiler: explicit choice, then `$CC`, then PATH.
+    /// Resolve a compiler for replay mode: explicit choice, then `$CC`, then
+    /// PATH (`ftlc`, `clang`, `gcc`).
     pub fn detect(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
+        Self::detect_with_mode(explicit, std, false)
+    }
+
+    /// Resolve a compiler capable of building shared libraries for `--resident`
+    /// mode. FTLC writes static executables only, so automatic detection skips
+    /// it and falls back to Clang or GCC.
+    pub fn detect_for_resident(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
+        Self::detect_with_mode(explicit, std, true)
+    }
+
+    fn detect_with_mode(
+        explicit: Option<&str>,
+        std: Option<&str>,
+        require_resident: bool,
+    ) -> Result<Self> {
         let mut tried: Vec<String> = Vec::new();
         let mut names: Vec<String> = Vec::new();
+        let mut push_unique = |name: String| {
+            if !names.iter().any(|existing| existing == &name) {
+                names.push(name);
+            }
+        };
         if let Some(e) = explicit {
-            names.push(e.to_string());
+            push_unique(e.to_string());
             #[cfg(windows)]
             if !e.to_ascii_lowercase().ends_with(".exe") {
-                names.push(format!("{e}.exe"));
+                push_unique(format!("{e}.exe"));
             }
         } else {
             if let Some(cc) = std::env::var("CC").ok().filter(|c| !c.trim().is_empty()) {
-                names.push(cc.clone());
+                push_unique(cc.clone());
                 #[cfg(windows)]
                 if !cc.to_ascii_lowercase().ends_with(".exe") {
-                    names.push(format!("{cc}.exe"));
+                    push_unique(format!("{cc}.exe"));
                 }
             }
-            names.extend(CANDIDATES.iter().map(|s| s.to_string()));
+            for candidate in CANDIDATES {
+                push_unique((*candidate).to_string());
+            }
         }
 
+        // Deduplicate by resolved lookup path rather than canonicalized target:
+        // on Windows `ftlc.exe` and `ftlc` resolve to the same path, whereas
+        // ccache-style symlink directories point distinct compiler names at one
+        // wrapper binary and must each be tried independently.
+        #[cfg(windows)]
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        #[cfg(not(windows))]
+        let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for name in names {
             let path = match which::which(&name) {
                 Ok(p) => p,
@@ -315,7 +368,14 @@ impl Toolchain {
                     continue;
                 }
             };
-            if let Some(tc) = load_cached(&path, std) {
+            #[cfg(windows)]
+            let seen_key = path.to_string_lossy().to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let seen_key = path.clone();
+            if !seen_paths.insert(seen_key) {
+                continue;
+            }
+            if let Some(tc) = load_cached(&path, std, require_resident) {
                 return Ok(tc);
             }
             let banner = match banner_of(&path) {
@@ -326,6 +386,13 @@ impl Toolchain {
                 }
             };
             let family = family_of(&banner);
+            if require_resident && family == Family::Ftlc {
+                tried.push(i18n::text_with(
+                    "compiler-resident-ftlc-unsupported",
+                    &[("path", path.display().to_string())],
+                ));
+                continue;
+            }
             let mut tc = Toolchain {
                 path,
                 family,
@@ -383,7 +450,14 @@ impl Toolchain {
                 ));
                 continue;
             }
-            store_cached(&tc, std);
+            if require_resident && !tc.supports_resident() {
+                tried.push(i18n::text_with(
+                    "compiler-resident-unsupported",
+                    &[("path", tc.path.display().to_string())],
+                ));
+                continue;
+            }
+            store_cached(&tc, std, require_resident);
             return Ok(tc);
         }
 
@@ -396,6 +470,20 @@ impl Toolchain {
             "compiler-not-found",
             &[("tried", tried.join(", ")), ("windows-note", windows_note),],
         ))
+    }
+
+    fn supports_resident(&self) -> bool {
+        if self.family == Family::Ftlc {
+            return false;
+        }
+        #[cfg(any(unix, windows))]
+        {
+            crate::eval::resident::probe_shared_library(self, PROBE_TIMEOUT)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
     }
 
     /// Render the argv for compiling `src` to `exe`.
@@ -415,16 +503,23 @@ impl Toolchain {
         // Enabled by -Wextra and not part of the umbrella.
         a.push("-Wno-unused-parameter".into());
         a.push("-fno-diagnostics-color".into());
-        a.push("-pipe".into());
+        if self.family == Family::Ftlc {
+            // FTLC caps diagnostics to 3 per warning kind by default. Without
+            // this, earlier retained session warnings can hide a warning from
+            // the newest input before stale-warning filtering runs.
+            a.push("--all-warnings".into());
+        } else {
+            a.push("-pipe".into());
+        }
         a.push("-x".into());
         a.push("c".into());
         a.push(src.display().to_string());
         a.push("-o".into());
         a.push(exe.display().to_string());
-        // Math lives in libm only on Unix. MinGW keeps it in the C runtime,
-        // and the probes never pass -lm, so a link failure would otherwise
-        // surface not at detection but at the user's first evaluation.
-        if !cfg!(windows) {
+        // Math lives in libm only on Unix with GCC/Clang. FTLC ships a built-in
+        // math runtime on every platform, and MinGW keeps math in the C
+        // runtime.
+        if !cfg!(windows) && self.family != Family::Ftlc {
             a.push("-lm".into());
         }
         a
@@ -481,18 +576,26 @@ impl Toolchain {
     }
 
     /// Can the value-printing runtime compile under the currently chosen
-    /// mode? Probed with the actual flag that will be used, so a forced
-    /// `--std` is judged as-is rather than assumed fine.
+    /// mode and the exact driver flags `compile_args` will pass? Probing the
+    /// full argument vector rejects incompatible drivers or missing flags
+    /// (such as FTLC's `--all-warnings` or Unix `-lm`) at detection time
+    /// instead of on the user's first evaluation.
     fn value_printer_ok(&self) -> bool {
-        let flag = if self.std.is_empty() {
-            None
-        } else {
-            Some(format!("-std={}", self.std))
+        let dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(_) => return false,
         };
-        match &flag {
-            Some(f) => self.probe(&[f], VALUE_PRINTER_PROBE),
-            None => self.probe(&[], VALUE_PRINTER_PROBE),
+        let src = dir.path().join("probe.c");
+        if std::fs::write(&src, VALUE_PRINTER_PROBE).is_err() {
+            return false;
         }
+        let exe = dir
+            .path()
+            .join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = Command::new(&self.path);
+        cmd.current_dir(dir.path());
+        cmd.args(self.compile_args(&src, &exe));
+        probe_output(&mut cmd).is_some_and(|c| c.status.is_some_and(|st| st.success()))
     }
 
     pub fn describe(&self) -> String {
@@ -527,10 +630,31 @@ mod tests {
     }
 
     #[test]
-    fn requested_standard_is_part_of_cache_identity() {
+    fn requested_standard_and_resident_mode_are_part_of_cache_identity() {
         let exe = std::env::current_exe().expect("current test executable");
-        assert_ne!(cache_key(&exe, None), cache_key(&exe, Some("c17")));
-        assert_ne!(cache_key(&exe, Some("c17")), cache_key(&exe, Some("c23")));
+        assert_ne!(
+            cache_key(&exe, None, false),
+            cache_key(&exe, Some("c17"), false)
+        );
+        assert_ne!(
+            cache_key(&exe, Some("c17"), false),
+            cache_key(&exe, Some("c23"), false)
+        );
+        assert_ne!(cache_key(&exe, None, false), cache_key(&exe, None, true));
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let first = dir.path().join("clang");
+            let second = dir.path().join("gcc");
+            std::os::unix::fs::symlink(&exe, &first).expect("first symlink");
+            std::os::unix::fs::symlink(&exe, &second).expect("second symlink");
+            assert_ne!(
+                cache_key(&first, None, false),
+                cache_key(&second, None, false),
+                "distinct multicall symlinks must not share a cache key"
+            );
+        }
     }
 
     #[test]
@@ -553,7 +677,10 @@ mod tests {
     }
 
     #[test]
-    fn family_detection_distinguishes_gcc_from_clang() {
+    fn family_detection_distinguishes_ftlc_clang_and_gcc() {
+        assert_eq!(family_of("ftlc 0.4.28 (x64-linux)"), Family::Ftlc);
+        assert_eq!(family_of("ftlc 0.4.28 (a64-macos)"), Family::Ftlc);
+        assert_eq!(family_of("ftlc 0.4.28 (x64-windows)"), Family::Ftlc);
         assert_eq!(family_of("clang version 22.1.6"), Family::Clang);
         assert_eq!(family_of("gcc (GCC) 14.2"), Family::Gnu);
         // Apple Command Line Tools may expose a gcc-named Clang driver.
@@ -561,9 +688,25 @@ mod tests {
     }
 
     #[test]
-    fn libm_is_linked_only_on_unix() {
-        // MinGW keeps math in the C runtime.
-        let tc = Toolchain {
+    fn candidate_order_prefers_ftlc_then_clang_then_gcc() {
+        let stems: Vec<&str> = CANDIDATES
+            .iter()
+            .map(|name| name.strip_suffix(".exe").unwrap_or(name))
+            .collect();
+        let mut unique = Vec::new();
+        for stem in stems {
+            if !unique.contains(&stem) {
+                unique.push(stem);
+            }
+        }
+        assert_eq!(unique, vec!["ftlc", "clang", "gcc"]);
+    }
+
+    #[test]
+    fn compile_args_match_compiler_family_and_platform() {
+        // MinGW keeps math in the C runtime; FTLC bundles its own runtime on
+        // every platform and needs --all-warnings rather than -pipe/-lm.
+        let gcc = Toolchain {
             path: "gcc".into(),
             family: Family::Gnu,
             version: String::new(),
@@ -571,7 +714,23 @@ mod tests {
             default_std: None,
             auto_std: false,
         };
-        let args = tc.compile_args(Path::new("in.c"), Path::new("out"));
-        assert_eq!(args.contains(&"-lm".to_string()), cfg!(unix));
+        let gcc_args = gcc.compile_args(Path::new("in.c"), Path::new("out"));
+        assert_eq!(gcc_args.contains(&"-lm".to_string()), cfg!(unix));
+        assert!(gcc_args.contains(&"-pipe".to_string()));
+        assert!(!gcc_args.contains(&"--all-warnings".to_string()));
+
+        let ftlc = Toolchain {
+            path: "ftlc".into(),
+            family: Family::Ftlc,
+            version: "ftlc 0.4.28 (x64-linux)".into(),
+            std: String::new(),
+            default_std: Some("gnu23".into()),
+            auto_std: false,
+        };
+        let ftlc_args = ftlc.compile_args(Path::new("in.c"), Path::new("out"));
+        assert!(ftlc_args.contains(&"--all-warnings".to_string()));
+        assert!(ftlc_args.contains(&"-fno-diagnostics-color".to_string()));
+        assert!(!ftlc_args.contains(&"-pipe".to_string()));
+        assert!(!ftlc_args.contains(&"-lm".to_string()));
     }
 }

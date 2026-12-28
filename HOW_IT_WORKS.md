@@ -44,7 +44,7 @@ In [6]: ptr
 Out[6]: 0x7ffd2f8c4a10
 ```
 
-Element counts come from `sizeof`, so no declarator is parsed and a genuine pointer keeps printing as an address. `char text[] = "hi"` still prints `"hi"`, but character-array previews stop at the array's `sizeof` bound even when no NUL terminator is present. GNU/Clang obtain that bound through unevaluated type inspection. Actual `char *` values retain the ordinary NUL-terminated string behavior. Beyond 100 elements the rest are summarized as `... (n more)`. Nesting is the one static property this cannot recover at run time, so arrays deeper than two dimensions, and arrays whose elements have no printer of their own (an array of pointers, for instance), show `<unprintable>` elements rather than a guess.
+Element counts come from `sizeof`, so no declarator is parsed and a genuine pointer keeps printing as an address. `char text[] = "hi"` still prints `"hi"`, but character-array previews stop at the array's `sizeof` bound even when no NUL terminator is present. FTLC, Clang, and GCC obtain that bound through unevaluated type inspection. Actual `char *` values retain the ordinary NUL-terminated string behavior. Beyond 100 elements the rest are summarized as `... (n more)`. Nesting is the one static property this cannot recover at run time, so arrays deeper than two dimensions, and arrays whose elements have no printer of their own (an array of pointers, for instance), show `<unprintable>` elements rather than a guess.
 
 Struct-member formatting never treats `char *` as a string: every pointer member is `NULL` or an address, fixed arrays are traversed structurally with the same 100-element bound, and a known nested struct calls its own printer. A top-level `struct P *` likewise prints only its address; explicit `*ptr` requests expansion. This differs intentionally from a top-level `char *` expression, where the user explicitly asked for the existing string dereference. Small flat structs stay on one line; larger, nested or array-bearing structs use indented multiline output. Multi-declarator fields, function-pointer declarators, bit-fields, flexible arrays, C11 anonymous members and unions conservatively produce a labelled raw byte dump instead of guessed member names.
 
@@ -54,10 +54,10 @@ String and character previews escape quotes, backslashes and control bytes using
 A bare expression at the prompt is usually a question (`x + 1`, `sizeof(int)`), so it is answered and forgotten. Bare expressions that may have effects — assignments, `++`/`--` or calls — are retained. References to macros defined in retained inputs are also kept conservatively, because expansion can hide a mutation or call. Captured stdin events independently force retention of their expression before the tape is attached. Successfully evaluated statements/declarations (including an expression with a trailing `;`) and file-scope items are retained without purity analysis. `%src` shows what will actually be replayed.
 
 ### 6. Remapping and Sanitizing Diagnostics
-The compiler sees a generated file with a prelude and all earlier statements above your input, so its line numbers are meaningless at the prompt. Locations attributable to the newest input — including GCC source-excerpt gutters — are rewritten to input-relative lines. Code generation records which other lines came from retained user inputs; source excerpts from `CS_PRINT`, `_Generic`, marker calls and wrapper code are removed while genuine earlier-input cross-references remain. Parser fallout that names the marker macro's internal `do` token is removed; an incomplete expression reports `expected expression at end of input` instead of blaming the wrapper's closing `)`.
+The compiler sees a generated file with a prelude and all earlier statements above your input, so its line numbers are meaningless at the prompt. Locations attributable to the newest input — including GCC/Clang ASCII (`|`) and FTLC Unicode (`│`) source-excerpt gutters — are rewritten to input-relative lines. Code generation records which other lines came from retained user inputs; source excerpts from `CS_PRINT`, `_Generic`, marker calls, internal `CS_*` macro expansion notes, FTLC summary footers (`1 error; ftlc --fix ...`) and wrapper code are removed while genuine earlier-input cross-references and user-defined macro notes remain. Parser fallout that names the marker macro's internal `do` token is removed; an incomplete expression reports `expected expression at end of input` instead of blaming the wrapper's closing `)`.
 
 ### 7. Compiler Capability Caching
-Successful startup probes are cached for seven days under the platform cache directory (`$XDG_CACHE_HOME/c-shell`, falling back to `~/.cache/c-shell`, on Unix; `%LOCALAPPDATA%\c-shell` on Windows). The cache key changes with compiler file metadata, requested standard, relevant toolchain environment, or c-shell version. Expired or malformed entries simply cause fresh probes.
+Successful startup probes are cached for seven days under the platform cache directory (`$XDG_CACHE_HOME/c-shell`, falling back to `~/.cache/c-shell`, on Unix; `%LOCALAPPDATA%\c-shell` on Windows). The cache key changes with the invoked compiler path, canonical target file metadata (so multicall symlinks such as `ccache` stay distinct), requested standard, resident shared-library mode, relevant toolchain environment (including `FTLC_REQUIRE_LEVEL`), or c-shell version. Expired or malformed entries simply cause fresh probes.
 
 ### 8. Batch Results and Repeated Measurements
 Ordinary inputs and `%time` share output rendering and session commits. In `-e` mode, values and program stdout go to stdout; diagnostics and timing information go to stderr. Failed magic commands contribute to the nonzero exit status in `-e` mode. Piped and redirected input keep the interactive REPL's tolerant exit status. Returning an exit code through `main` lets generated-source temporary directories clean up on success and failure.
@@ -86,10 +86,12 @@ Checks stop at the first detected error, and leak detection is disabled for
 session allocations. Sanitizer reports use a private log directory per run,
 separate from program stderr, so live prompts remain immediate and native
 stack traces cannot bypass formatting in the terminal. Some combined GCC
-runtimes still write UBSan reports to stderr: a streaming prefix filter
+runtimes and FTLC's built-in UBSan write UBSan reports directly to stderr: a
+streaming prefix filter
 withholds those reports across pipe chunks while preserving program prompts,
 and the captured report follows the same formatting path. Probes accept both
-reporting paths. Report reads obey the capture limit.
+reporting paths (on FTLC, ASan probes fail cleanly and `Auto` selects UBSan).
+Report reads obey the capture limit.
 Runtime failures are recognized even during retained replay or exit handlers
 after the completion marker. Source locations remain internal; summaries omit
 line numbers and paths in both terminal and batch modes.
@@ -135,11 +137,12 @@ pending program-input read. Child process groups (Unix) or Job Objects
 (Windows) clean up descendants, and interrupted inputs are not committed.
 The next input clears the interrupt flag and uses the same session.
 
-CI runs real compilers on Linux (GCC and Clang), macOS (Clang) and Windows
+CI runs real compilers on Linux (FTLC, GCC, and Clang), macOS (Clang) and Windows
 (WinLibs GCC, plus a Clang compiler-switch check). The Web PTY regression
 exercises edit, compile, run and input interruptions, recovery, descendant
 cleanup and terminal CRLF input on each native runner.
-Linux/macOS jobs require working ASan and UBSan; a missing required backend
+Linux GCC/Clang and macOS jobs require working ASan and UBSan; Linux FTLC
+requires UBSan (FTLC does not implement ASan). A missing required backend
 fails the tests. Windows `%check` execution tests skip when MinGW sanitizer
 runtimes are unavailable, while resident rejection is always tested.
 Windows validation belongs to the native WinLibs CI job; no local Windows

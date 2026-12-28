@@ -1,5 +1,5 @@
 app-about = An interactive prompt for C
-arg-cc = C compiler to use (default: $CC, then the first one found on PATH)
+arg-cc = C compiler to use (default: $CC, then ftlc, clang, or gcc on PATH)
 arg-std = Language standard, e.g. c11, c17, c23 (default: compiler default)
 arg-eval = Evaluate CODE and exit (repeatable); failures set a nonzero exit code
 arg-timeout = Seconds each compilation or program run may take (default: 10)
@@ -237,12 +237,14 @@ windows-buffer-overrun = stack buffer overrun detected
 compiler-cannot-build = {$path} (cannot build a working program)
 compiler-standard-unsupported = {$path} (does not support requested standard {$standard})
 compiler-printer-unsupported = {$path} (selected mode cannot compile the value printer)
+compiler-resident-ftlc-unsupported = {$path} (FTLC does not support shared libraries required by --resident; use replay mode without --resident, or clang/gcc)
+compiler-resident-unsupported = {$path} (cannot build shared libraries required by --resident)
 compiler-not-found =
     no usable C compiler found (tried: {$tried}).
     c-shell requires a mode capable of its C11-style value printer.
-    Install gcc or clang, or point c-shell at one with --cc <path>.{$windows-note}
+    Install ftlc, clang, or gcc, or point c-shell at one with --cc <path>.{$windows-note}
 compiler-windows-note =
-    On Windows, install WinLibs GCC (or another MinGW-w64 GCC) and put its bin directory on PATH.
+    On Windows, install FTLC, or WinLibs GCC / MinGW-w64 Clang, and put its bin directory on PATH.
 compiler-default-std = default std
 compiler-default-std-value = default std {$standard}
 compiler-auto-std = -std={$selected}, auto-raised: default {$default} lacks _Generic

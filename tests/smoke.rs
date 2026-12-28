@@ -16,6 +16,53 @@ use tungstenite::{
 
 struct ChildGuard(Child);
 
+fn test_compiler() -> std::path::PathBuf {
+    if let Some(cc) = std::env::var_os("CC").filter(|c| !c.is_empty())
+        && let Ok(path) = which::which(&cc)
+    {
+        return path;
+    }
+    for name in ["ftlc", "clang", "gcc"] {
+        if let Ok(path) = which::which(name) {
+            return path;
+        }
+    }
+    panic!("no supported test compiler (ftlc, clang, gcc) found on PATH");
+}
+
+#[cfg(unix)]
+fn is_ftlc_binary(path: &std::path::Path) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("ftlc")
+        })
+}
+
+#[cfg(unix)]
+fn test_resident_compiler() -> std::path::PathBuf {
+    if let Some(cc) = std::env::var_os("CC").filter(|c| !c.is_empty())
+        && let Ok(path) = which::which(&cc)
+        && !is_ftlc_binary(&path)
+    {
+        return path;
+    }
+    for name in ["clang", "gcc"] {
+        if let Ok(path) = which::which(name) {
+            return path;
+        }
+    }
+    panic!("no shared-library test compiler (clang, gcc) found on PATH");
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -189,15 +236,7 @@ fn interactive_terminal_recovers_from_interrupts_in_edit_compile_run_and_input()
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
-    let compiler_name = std::env::var_os("CC").unwrap_or_else(|| {
-        if cfg!(windows) {
-            "gcc".into()
-        } else {
-            "cc".into()
-        }
-    });
-    let compiler =
-        which::which(&compiler_name).expect("resolve the real compiler before wrapping it");
+    let compiler = test_compiler();
     let make_command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_c-shell"));
         command
@@ -340,10 +379,7 @@ fn expression_strategy_cache_saves_compilations_and_invalidates_on_context_chang
         .arg(&wrapper)
         .args(["--lang", "en"])
         .env("C_SHELL_PLAN_LOG", &log)
-        .env(
-            "C_SHELL_PLAN_CC",
-            std::env::var_os("CC").unwrap_or_else(|| "cc".into()),
-        );
+        .env("C_SHELL_PLAN_CC", test_compiler());
     for input in [
         "int matrix[2][2] = {{1,2},{3,4}};",
         "matrix",
@@ -999,16 +1035,25 @@ fn defining_things_without_using_them_warns_nothing() {
 
 #[test]
 fn real_warnings_still_show() {
-    // Suppressing REPL noise must not take genuine diagnostics with it.
-    //
-    // The comparison must go through *variables*: on a constant expression
-    // like `-1 > 0u` clang folds and deliberately stays silent, and this
-    // test's job is to pass on every compiler family. gcc and clang warn
-    // via -Wsign-compare, all within default levels.
-    let out = run(&["int neg = -1;", "unsigned pos = 0;", "neg > pos"]);
+    // Suppressing REPL noise must not take genuine diagnostics with it, even
+    // after several earlier session statements emitted the same warning kind
+    // (FTLC caps shown warnings per kind unless --all-warnings is passed).
+    let out = run(&[
+        "int neg = -1;",
+        "unsigned pos = 0;",
+        "neg > pos;",
+        "neg < pos;",
+        "neg >= pos;",
+        "neg <= pos;",
+        "neg == pos",
+    ]);
     assert!(
         out.contains("warning"),
         "sign-compare warning disappeared:\n{out}"
+    );
+    assert!(
+        out.contains("Out[7]: 0"),
+        "final expression value missing:\n{out}"
     );
 }
 
@@ -2027,10 +2072,7 @@ exec "${C_SHELL_TEST_CC:-cc}" "$@"
         .arg(&wrapper)
         .args(["--lang", "en", "-e", "%timeit 1+1"])
         .env("C_SHELL_TEST_LOG", &log)
-        .env(
-            "C_SHELL_TEST_CC",
-            std::env::var_os("CC").unwrap_or_else(|| "cc".into()),
-        )
+        .env("C_SHELL_TEST_CC", test_compiler())
         .output()
         .unwrap();
     assert!(
@@ -2186,7 +2228,7 @@ fn runtime_checks_report_undefined_arithmetic_and_leave_session_usable() {
     for message in [
         "signed integer overflow",
         "division by zero",
-        "shift exponent -1",
+        "invalid bit shift",
     ] {
         assert!(stderr.contains(message), "missing {message}: {stderr}");
     }
@@ -2299,15 +2341,17 @@ exec "$C_SHELL_CHECK_CC" "$@"
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let run = |resident: bool, inputs: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_c-shell"));
+        let underlying = if resident {
+            test_resident_compiler()
+        } else {
+            test_compiler()
+        };
         command
             .arg("--cc")
             .arg(&wrapper)
             .args(["--lang", "zh"])
             .env("C_SHELL_CHECK_LOG", &log)
-            .env(
-                "C_SHELL_CHECK_CC",
-                std::env::var_os("CC").unwrap_or_else(|| "cc".into()),
-            );
+            .env("C_SHELL_CHECK_CC", underlying);
         if resident {
             command.arg("--resident");
         }
@@ -2403,10 +2447,7 @@ exec "$C_SHELL_CHECK_CC" "$@"
             "-e",
             "42",
         ])
-        .env(
-            "C_SHELL_CHECK_CC",
-            std::env::var_os("CC").unwrap_or_else(|| "cc".into()),
-        )
+        .env("C_SHELL_CHECK_CC", test_compiler())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2806,8 +2847,7 @@ fn assert_source_compiles_and_runs(source: &str) {
         .path()
         .join(format!("session{}", std::env::consts::EXE_SUFFIX));
     std::fs::write(&file, source).unwrap();
-    let compiler =
-        std::env::var_os("CC").unwrap_or_else(|| if cfg!(windows) { "gcc" } else { "cc" }.into());
+    let compiler = test_compiler();
     let compiled = Command::new(compiler)
         .args(["-std=c11", "-Wall", "-Werror", "-Wno-unused"])
         .arg(&file)
@@ -3320,4 +3360,157 @@ fn resident_mode_only_allows_output() {
             "{code}: {stderr}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn default_compiler_prefers_ftlc_falls_back_on_failure_and_skips_ftlc_for_resident() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real_cc = test_resident_compiler();
+    let dir = tempfile::tempdir().unwrap();
+    let fake_ftlc = dir.path().join("ftlc");
+    std::fs::write(
+        &fake_ftlc,
+        r#"#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    printf 'ftlc 0.4.28 (x64-linux)\n'
+    exit 0
+fi
+for arg do
+    shift
+    [ "$arg" = "--all-warnings" ] && continue
+    set -- "$@" "$arg"
+done
+exec "$C_SHELL_REAL_CC" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ftlc, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => {
+            let mut paths = vec![dir.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&existing));
+            std::env::join_paths(paths).unwrap()
+        }
+        None => std::ffi::OsString::from(dir.path()),
+    };
+
+    // 1. Default replay mode prefers `ftlc` over `clang` and `gcc`.
+    let default_replay = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+        .env_remove("CC")
+        .env("PATH", &path_env)
+        .env("C_SHELL_REAL_CC", &real_cc)
+        .args(["--no-color", "--lang", "en", "-e", "%cc", "-e", "1 + 1"])
+        .output()
+        .unwrap();
+    assert!(
+        default_replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_replay.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&default_replay.stdout);
+    assert!(stdout.contains("ftlc 0.4.28 (x64-linux)"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("2"), "{stdout}");
+
+    // 2. Default `--resident` mode skips `ftlc` and falls back to clang/gcc.
+    let default_resident = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+        .env_remove("CC")
+        .env("PATH", &path_env)
+        .env("C_SHELL_REAL_CC", &real_cc)
+        .args([
+            "--no-color",
+            "--lang",
+            "en",
+            "--resident",
+            "-e",
+            "%cc",
+            "-e",
+            "int x = 5;",
+            "-e",
+            "x + 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        default_resident.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_resident.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&default_resident.stdout);
+    assert!(!stdout.contains("ftlc"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("6"), "{stdout}");
+
+    // 3. Explicit `--resident --cc ftlc` fails cleanly with localized guidance.
+    for (lang, expected) in [
+        ("en", "FTLC does not support shared libraries"),
+        ("zh", "FTLC 不支持 --resident 所需的共享库"),
+    ] {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+            .env_remove("CC")
+            .env("PATH", &path_env)
+            .env("C_SHELL_REAL_CC", &real_cc)
+            .args([
+                "--no-color",
+                "--lang",
+                lang,
+                "--resident",
+                "--cc",
+                "ftlc",
+                "-e",
+                "1 + 1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains(expected), "{lang}: {stderr}");
+    }
+
+    // 4. `%cc ftlc` inside `--resident` is rejected without clearing the session.
+    let switch_rejected = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+        .env_remove("CC")
+        .env("PATH", &path_env)
+        .env("C_SHELL_REAL_CC", &real_cc)
+        .args([
+            "--no-color",
+            "--lang",
+            "en",
+            "--resident",
+            "-e",
+            "int keep = 9;",
+            "-e",
+            "%cc ftlc",
+            "-e",
+            "keep",
+        ])
+        .output()
+        .unwrap();
+    assert!(!switch_rejected.status.success());
+    let stdout = String::from_utf8_lossy(&switch_rejected.stdout);
+    let stderr = String::from_utf8_lossy(&switch_rejected.stderr);
+    assert!(
+        stderr.contains("FTLC does not support shared libraries"),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "9\n");
+
+    // 5. A broken `ftlc` on PATH falls back cleanly to clang/gcc in replay mode.
+    std::fs::write(&fake_ftlc, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake_ftlc, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fallback = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+        .env_remove("CC")
+        .env("PATH", &path_env)
+        .args(["--no-color", "--lang", "en", "-e", "%cc", "-e", "2 + 2"])
+        .output()
+        .unwrap();
+    assert!(
+        fallback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fallback.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&fallback.stdout);
+    assert!(!stdout.contains("ftlc"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("4"), "{stdout}");
 }

@@ -65,6 +65,48 @@ const SHARED_FLAGS: &[&str] = &["-shared", "-Werror=vla", "-Wl,--exclude-all-sym
 #[cfg(windows)]
 const LIB_EXT: &str = "dll";
 
+/// Verify that `tc` can compile and link a tiny resident step shared library
+/// with the exact platform flags used by `Resident::compile`.
+pub(crate) fn probe_shared_library(tc: &crate::toolchain::Toolchain, timeout: Duration) -> bool {
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    let source = dir.path().join("probe_step.c");
+    let library = dir.path().join(format!("probe_step.{LIB_EXT}"));
+    if std::fs::write(
+        &source,
+        "void cs_step_0(void **cs_slot) { (void)cs_slot; }\nvoid cs_flush_0(void) {}\n",
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut args = tc.compile_args(&source, &library);
+    args.splice(0..0, SHARED_FLAGS.iter().map(|flag| flag.to_string()));
+    #[cfg(windows)]
+    {
+        let definition = dir.path().join("probe_step.def");
+        let import_library = library.with_extension("dll.a");
+        if std::fs::write(&definition, "EXPORTS\n    cs_step_0\n    cs_flush_0\n").is_err() {
+            return false;
+        }
+        args.extend([
+            "-x".to_string(),
+            "none".to_string(),
+            definition.display().to_string(),
+            "-Xlinker".to_string(),
+            "--out-implib".to_string(),
+            "-Xlinker".to_string(),
+            import_library.display().to_string(),
+        ]);
+    }
+    let mut command = Command::new(&tc.path);
+    command.current_dir(dir.path()).args(&args);
+    proc::run_captured(&mut command, timeout, false)
+        .ok()
+        .is_some_and(|cap| cap.status.is_some_and(|st| st.success()) && library.exists())
+}
+
 // ---------------------------------------------------------------------------
 // Runner process (server side)
 // ---------------------------------------------------------------------------

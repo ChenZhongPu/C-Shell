@@ -64,9 +64,10 @@ Out[5]: 1
 
 ## Highlights
 
-- **Your compiler, your answers.** GNU GCC (WinLibs on Windows), LLVM Clang,
-  and Apple Clang determine the language rules, ABI behavior, warnings, and
-  errors.
+- **Your compiler, your answers.** [FTLC](https://github.com/rysana-os/ftlc)
+  (recommended and preferred by default for fast single-process builds),
+  LLVM/Apple Clang, and GNU GCC (WinLibs on Windows) determine the language
+  rules, ABI behavior, warnings, and errors.
 - **A stateful C session.** Declarations, statements, functions, and types
   remain available to later inputs without replacing C's normal scope rules.
 - **Interactive editing.** Syntax highlighting, completion, history, smart
@@ -98,14 +99,43 @@ change with compiler version, flags, surrounding code or another execution.
 
 ## Installation
 
-Requires a Rust toolchain to build and, at runtime, GNU GCC, LLVM Clang, or
-Apple Clang. On Windows, use WinLibs GCC (or another MinGW-w64 GCC) and put
-its `bin` directory on `PATH`; MSVC is not supported. The `clang` bundled
-with WinLibs targets MinGW-w64 too and works through the same GNU command
-line. Windows CI runs the suite with GCC and checks switching to Clang.
-`clang-cl` is not supported.
-Other compilers are not part of the supported or tested compatibility
-surface.
+Requires a Rust toolchain to build and, at runtime, one of the three supported
+compilers: **[FTLC](https://github.com/rysana-os/ftlc) (recommended)**, Clang
+(LLVM or Apple Clang), or GNU GCC. Other compilers are not part of the
+supported or tested compatibility surface.
+
+> [!TIP]
+> **FTLC is recommended for everyday REPL use.** Because c-shell recompiles on
+> each evaluation, FTLC's single-process direct-to-machine-code pipeline makes
+> interactive turns noticeably faster while defaulting to C23 (`gnu23`) and
+> shipping its own runtime and math library—requiring no MinGW/WinLibs setup on
+> Windows. c-shell selects `ftlc` automatically whenever it is on `PATH`, and
+> falls back to `clang` or `gcc` automatically if FTLC is not installed (or
+> when using `--resident`, which needs shared libraries).
+
+### Install a C compiler
+
+**Recommended — FTLC** (Linux, macOS on Apple Silicon, Windows x64):
+
+```sh
+# Linux / macOS
+curl -fsSL https://ftlc.sh | bash
+export PATH="$HOME/.ftlc/bin:$PATH"   # add to your shell profile
+```
+
+```powershell
+# Windows (PowerShell) — installs to %LOCALAPPDATA%\ftlc\bin and updates PATH
+irm https://ftlc.sh/install.ps1 | iex
+```
+
+**Fallback alternatives — Clang or GCC:**
+- **Linux / macOS:** install `clang` or `gcc` via your system package manager
+  or Xcode Command Line Tools.
+- **Windows:** install WinLibs GCC (or another MinGW-w64 GCC/Clang) and put its
+  `bin` directory on `PATH`. MSVC (`cl.exe`) and `clang-cl` are not supported.
+  Windows CI runs the suite with GCC and checks switching to Clang.
+
+### Install c-shell
 
 Install the published crate from crates.io:
 
@@ -120,21 +150,24 @@ cargo install --path .
 ```
 
 With `--cc`, only that compiler is tried. Otherwise startup checks `$CC`, then
-PATH (`cc`, `gcc`, `clang`; on Windows `gcc`, `clang`, `cc`). `--cc` and `$CC`
+PATH in cross-platform preference order: `ftlc`, `clang`, `gcc` (with `.exe`
+also tried on Windows). `--cc` and `$CC`
 must name one executable or path, not a
 shell command containing flags. The first candidate that passes every check
 wins. Capabilities are probed by trial compilation, never derived from version
 strings — executable names can be aliases, and distros backport features. For
 example, Apple Command Line Tools may provide `/usr/bin/gcc` as an Apple Clang
 driver, while GNU GCC installed separately through Homebrew or MacPorts is
-genuine GCC.
+genuine GCC. In `--resident` mode, `ftlc` is skipped automatically during
+detection because FTLC writes static executables without shared libraries, so
+startup falls back to `clang` or `gcc`.
 
 ```sh
-c-shell                              # auto-detect a compiler
+c-shell                              # auto-detect: ftlc (default) → clang → gcc
 c-shell --cc clang --std c23         # request compiler and mode; verify the banner
 c-shell --timeout 30                 # deadline for each compilation and program run
 c-shell --lang zh                    # force the Chinese UI (use en for English)
-c-shell --resident                   # keep state in a resident runner
+c-shell --resident                   # keep state in a resident runner (uses clang/gcc)
 c-shell --web                        # open a browser terminal on this machine
 c-shell --web --no-open              # print its local URL without opening it
 c-shell -e 'sizeof(long)'            # evaluate and exit: bare value on stdout,
@@ -178,7 +211,7 @@ additional local safeguard, not a reason to share it with untrusted local
 processes or users.
 
 The language standard defaults to **whatever your compiler defaults to**
-(gnu23 for gcc 16, gnu17 for clang 22; the banner shows what was detected).
+(gnu23 for ftlc and gcc 16, gnu17 for clang 22; the banner shows what was detected).
 This matches the compiler's language mode, not its entire command line:
 c-shell also adds diagnostics, output and platform link flags plus generated
 REPL scaffolding.
@@ -222,9 +255,10 @@ Common headers (`stdio`, `stdlib`, `string`, `math`, `stdbool`, `stdint`,
 pre-included, so no `#include` is needed for the everyday library. `uchar` is
 also pre-included when the compiler can confirm that the host C library
 provides it; some macOS SDKs omit that header. `%header` shows the exact
-guarded include block. Unix builds link `-lm`; Windows math functions come
-from the C runtime. GNU-style GCC/Clang drivers use `-Wall -Wextra`. The
-warning is often exactly the thing you came to check.
+guarded include block. Unix builds with GCC/Clang link `-lm`; FTLC bundles its own math runtime on
+every platform, and Windows MinGW math functions come from the C runtime. All
+three supported drivers use `-Wall -Wextra`. The warning is often exactly the
+thing you came to check.
 
 ### Rebinding declarations and definitions
 
@@ -320,7 +354,8 @@ Check status messages and native sanitizer reports are English-only apart
 from the toolchain's own diagnostic language. An unavailable requested
 checker produces an error rather than silently running unchecked. Support
 depends on the compiler, target and installed runtime; no Clang dependency is
-required. Failed checks set a nonzero exit status in batch mode.
+required (FTLC supports `--undefined` / UBSan, while Clang and GCC can provide
+both ASan and UBSan). Failed checks set a nonzero exit status in batch mode.
 
 Runtime checks cover only executed paths and supported error classes, and do
 not prove that the code is correct. They execute real C code and can cause
@@ -545,8 +580,8 @@ file. The separate current-session input archive exists only for direct
 ## How it works
 
 c-shell works by reassembling your session and passing complete C files to your
-real host compiler (GNU GCC, including WinLibs on Windows, or LLVM/Apple
-Clang).
+real host compiler (FTLC by default when available, falling back to LLVM/Apple
+Clang or GNU GCC / WinLibs on Windows).
 
 Direct `scanf`, `getchar`, `getc(stdin)`, `fgetc(stdin)` and
 `fgets(..., stdin)` reuse recorded input during replay. Value previews escape
@@ -567,7 +602,8 @@ steps execute again only when recovering from a crash, timeout or interrupt.
 Variables, arrays, structs, function pointers, functions (including
 redefinition), types and macros work; variable-length arrays and stdin reads
 are not supported. `%check` is unavailable in resident mode. Changing the compiler
-with `%cc` clears the resident session. Windows supports WinLibs GCC and Clang. See
+with `%cc` clears the resident session. Resident mode requires shared libraries,
+so it uses Clang or GCC (WinLibs GCC and Clang on Windows) and skips FTLC. See
 [DESIGN.md](DESIGN.md) for the design and its limits.
 
 Variable references are resolved after preprocessing, so struct members and

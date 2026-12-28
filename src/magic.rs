@@ -137,6 +137,7 @@ fn unsupported_bits_type(diag: &str) -> bool {
         || lower.contains("cs_bits");
     let reports_mismatch = lower.contains("not compatible")
         || lower.contains("no compatible")
+        || lower.contains("no association matches")
         || lower.contains("expansion of macro");
     names_dispatch && reports_mismatch
 }
@@ -151,6 +152,7 @@ fn unsupported_unicode_type(diag: &str) -> bool {
         || lower.contains("cs_print_unicode");
     let reports_mismatch = lower.contains("not compatible")
         || lower.contains("no compatible")
+        || lower.contains("no association matches")
         || lower.contains("expansion of macro");
     names_dispatch && reports_mismatch
 }
@@ -669,7 +671,12 @@ pub fn handle(
                 } else {
                     Some(std.as_str())
                 };
-                match crate::toolchain::Toolchain::detect(Some(rest[0]), std_opt) {
+                let detected = if ev.is_resident() {
+                    crate::toolchain::Toolchain::detect_for_resident(Some(rest[0]), std_opt)
+                } else {
+                    crate::toolchain::Toolchain::detect(Some(rest[0]), std_opt)
+                };
+                match detected {
                     Ok(tc) => {
                         if ev.is_resident() && ev.tc.path != tc.path {
                             session.reset();
@@ -693,7 +700,12 @@ pub fn handle(
                 // re-detection re-runs the _Generic viability check too.
                 let req = if want == "default" { None } else { Some(want) };
                 let path = ev.tc.path.display().to_string();
-                match crate::toolchain::Toolchain::detect(Some(&path), req) {
+                let detected = if ev.is_resident() {
+                    crate::toolchain::Toolchain::detect_for_resident(Some(&path), req)
+                } else {
+                    crate::toolchain::Toolchain::detect(Some(&path), req)
+                };
+                match detected {
                     Ok(new) if req.is_none() || new.std == want => {
                         ev.set_toolchain(new);
                         println!("{}", ev.tc.describe());
@@ -747,6 +759,9 @@ mod tests {
             "error: controlling expression type 'struct Pair' not compatible with any generic association type"
         ));
         assert!(unsupported_bits_type(
+            "error: _Generic: no association matches the controlling expression"
+        ));
+        assert!(unsupported_bits_type(
             "note: in expansion of macro ‘CS_BITS’"
         ));
         assert!(!unsupported_bits_type(
@@ -775,6 +790,9 @@ mod tests {
     fn recognizes_cross_compiler_unicode_type_mismatches() {
         assert!(unsupported_unicode_type(
             "error: controlling expression type 'struct Pair *' not compatible with any generic association type"
+        ));
+        assert!(unsupported_unicode_type(
+            "error: _Generic: no association matches the controlling expression"
         ));
         assert!(unsupported_unicode_type(
             "note: in expansion of macro ‘CS_PRINT_UNICODE’"

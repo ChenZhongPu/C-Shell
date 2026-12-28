@@ -28,6 +28,10 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            name: linux-ftlc
+            ftlc: true
+            sanitizers: undefined
+          - os: ubuntu-latest
             name: linux-gcc
             cc: gcc
             sanitizers: all
@@ -47,7 +51,6 @@ jobs:
             sanitizers: none
     runs-on: ${{ matrix.os }}
     env:
-      CC: ${{ matrix.cc }}
       C_SHELL_TEST_REQUIRE_SANITIZERS: ${{ matrix.sanitizers }}
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +67,13 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y gcc clang libclang-rt-dev
 
+      - name: Install FTLC
+        if: matrix.ftlc
+        shell: bash
+        run: |
+          curl -fsSL https://ftlc.sh | bash
+          echo "$HOME/.ftlc/bin" >> "$GITHUB_PATH"
+
       - name: Add the GNU Windows Rust target
         if: runner.os == 'Windows'
         run: rustup target add ${{ matrix.target }}
@@ -71,7 +81,7 @@ jobs:
       - name: Show detected C compilers
         shell: bash
         run: |
-          for c in cc gcc clang; do
+          for c in ftlc clang gcc; do
             command -v "$c" >/dev/null 2>&1 && echo "$c -> $(command -v "$c")" || true
           done
 
@@ -95,6 +105,15 @@ jobs:
           [[ -f "$bin.exe" ]] && bin="$bin.exe"
           cp "$bin" stage/
 
+      - name: Verify FTLC is selected by default
+        if: matrix.ftlc
+        shell: bash
+        run: |
+          unset CC
+          out="$(./stage/c-shell --no-color --lang en -e '%cc')"
+          echo "$out"
+          grep -q '^ftlc ' <<< "$out"
+
       - uses: actions/upload-artifact@v4
         with:
           name: c-shell-dev-${{ matrix.name }}
@@ -103,6 +122,11 @@ jobs:
       - name: Test
         shell: bash
         run: |
+          if [[ -n "${{ matrix.cc }}" ]]; then
+            export CC="${{ matrix.cc }}"
+          else
+            unset CC
+          fi
           if [[ -n "${{ matrix.target }}" ]]; then
             cargo test --all-targets --target "${{ matrix.target }}"
           else

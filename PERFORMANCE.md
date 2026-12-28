@@ -48,8 +48,12 @@ Run the opt-in benchmark with:
 cargo test --bin c-shell benchmark_evaluation_strategies -- --ignored --nocapture
 ```
 
-`CC` selects the compiler. The benchmark prints its version, cold/warm
-compile counts and median times. To repeat the historical comparison, apply
+`CC` selects the compiler (unset it with `ftlc` on `PATH` to measure FTLC).
+The benchmark prints its version, cold/warm
+compile counts and median times. Because FTLC compiles in a single process
+without external assembler/linker invocations, installing FTLC as the default
+compiler provides an additional per-evaluation speedup on top of strategy
+caching. To repeat the historical comparison, apply
 only the ignored measurement test and `compile_count` instrumentation to the
 baseline; adapt its session setup to that revision's public fields.
 
@@ -87,8 +91,9 @@ File-stream reads remain native. A Web PTY test exercises Ctrl-C during editing,
 compilation, execution and pending input, followed by continued evaluation,
 CRLF terminal input and compiler-descendant cleanup.
 
-CI runs real compilers on Linux (GCC and Clang), macOS (Clang) and Windows
+CI runs real compilers on Linux (FTLC, GCC, and Clang), macOS (Clang) and Windows
 (WinLibs GCC, with a Clang compiler-switch check). Windows execution is verified
 by that native CI job, without local Windows cross-compilation.
-Linux/macOS jobs require working ASan and UBSan; Windows runtime-check execution
+Linux GCC/Clang and macOS jobs require working ASan and UBSan; Linux FTLC
+requires UBSan (FTLC does not implement ASan); Windows runtime-check execution
 tests skip if the selected MinGW installation lacks sanitizer runtimes.

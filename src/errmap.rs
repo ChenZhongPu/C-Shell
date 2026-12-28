@@ -87,9 +87,21 @@ pub fn remap(
             None
         }
     };
+    let src_fwd = src.replace('\\', "/");
     let mut out = String::with_capacity(raw.len());
     let mut dropping_generated_gutter = false;
     for line in raw.lines() {
+        if is_ftlc_summary_footer(line) {
+            if out.ends_with("\n\n") {
+                out.pop();
+            }
+            dropping_generated_gutter = false;
+            continue;
+        }
+        if is_generated_macro_note(line) {
+            dropping_generated_gutter = true;
+            continue;
+        }
         if let Some(gutter) = remap_gutter(line, start, count, session_ranges) {
             match gutter {
                 Gutter::Keep(line) => {
@@ -110,7 +122,7 @@ pub fn remap(
         }
         dropping_generated_gutter = false;
 
-        match split_location(line, src) {
+        match split_location(line, src, &src_fwd) {
             // An incomplete expression can make the closing `));` wrapper
             // appear as the unexpected token. Report the actual user-facing
             // condition without quoting punctuation c-shell injected.
@@ -141,7 +153,15 @@ pub fn remap(
             // generated main wrapper are retained only under an internal tag;
             // public warning/error filters drop the complete block.
             Some((_, rest)) => out.push_str(&format!("<generated>{rest}")),
-            None => out.push_str(&line.replace(src, "<input>")),
+            None => {
+                let scrubbed = line.replace(src, "<input>");
+                let scrubbed = if src_fwd != src {
+                    scrubbed.replace(&src_fwd, "<input>")
+                } else {
+                    scrubbed
+                };
+                out.push_str(&scrubbed);
+            }
         }
         out.push('\n');
     }
@@ -153,9 +173,10 @@ enum Gutter {
     Generated,
 }
 
-/// Rewrite the line number in a GCC/Clang source-excerpt gutter (`  42 | ...`).
-/// New-input lines are renumbered, retained session lines keep their text with
-/// the meaningless generated number blanked, and scaffolding lines disappear.
+/// Rewrite the line number in a GCC/Clang (`  42 | ...`) or FTLC
+/// (`  42 │ ...`) source-excerpt gutter. New-input lines are renumbered,
+/// retained session lines keep their text with the meaningless generated
+/// number blanked, and scaffolding lines disappear.
 fn remap_gutter(
     line: &str,
     start: usize,
@@ -169,7 +190,7 @@ fn remap_gutter(
         return None;
     }
     let rest = &trimmed[digits.len()..];
-    if !rest.starts_with(" |") {
+    if !rest.starts_with(" |") && !rest.starts_with(" │") {
         return None;
     }
     let n: usize = digits.parse().ok()?;
@@ -194,7 +215,72 @@ fn remap_gutter(
 }
 
 fn is_gutter_continuation(line: &str) -> bool {
-    line.trim_start().starts_with('|')
+    let trimmed = line.trim_start();
+    trimmed.starts_with('|') || trimmed.starts_with('│')
+}
+
+/// Drop FTLC's unanchored macro-expansion note lines when they point into
+/// c-shell's own generated `CS_*` wrapper macros.
+fn is_generated_macro_note(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("note: in expansion of macro ")
+        .or_else(|| trimmed.strip_prefix("note: written here, in macro "))
+    else {
+        return false;
+    };
+    let Some(name) = rest
+        .strip_prefix('\'')
+        .or_else(|| rest.strip_prefix('‘'))
+        .or_else(|| rest.strip_prefix('`'))
+    else {
+        return false;
+    };
+    [
+        "CS_PRINT",
+        "CS_BITS",
+        "CS_TYPE_",
+        "CS_MARK",
+        "CS_MEMBER_",
+        "CS_STRING_BOUND",
+        "CS_VAL",
+        "CS_IS_ARRAY",
+        "CS_ARRAY_",
+        "CS_AGG_",
+        "CS_UNICODE_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+/// Drop FTLC's trailing diagnostic summary line (`1 error`, `2 warnings`,
+/// `1 error; ftlc --fix fixes 1`, etc.): its counts include filtered session
+/// warnings and its `--fix` hint refers to a deleted temporary file.
+fn is_ftlc_summary_footer(line: &str) -> bool {
+    fn strip_count_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let rest = s[digits..].strip_prefix(' ')?.strip_prefix(word)?;
+        Some(rest.strip_prefix('s').unwrap_or(rest))
+    }
+
+    let rest = if let Some(after_errors) = strip_count_word(line, "error") {
+        if let Some(after_comma) = after_errors.strip_prefix(", ") {
+            let Some(after_warnings) = strip_count_word(after_comma, "warning") else {
+                return false;
+            };
+            after_warnings
+        } else {
+            after_errors
+        }
+    } else if let Some(after_warnings) = strip_count_word(line, "warning") {
+        after_warnings
+    } else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(" (") || rest.starts_with("; ftlc --fix")
 }
 
 fn in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
@@ -230,6 +316,7 @@ fn is_wrapper_fallout(
     let closes_wrapper = matches!(next_line.trim(), "));" | ")));" | "),");
     closes_wrapper
         && (rest.contains("expected expression")
+            || rest.contains("expected an expression")
             || (rest.contains("syntax error")
                 && ["')'", "‘)’", "`)'"]
                     .iter()
@@ -282,7 +369,8 @@ fn is_marker_fallout(
         "expected ‘;’ at end",
     ]
     .iter()
-    .any(|text| rest.contains(text));
+    .any(|text| rest.contains(text))
+        || rest.trim_end().ends_with("error: expected ';'");
     missing_semicolon
         && diagnostic_column(rest).is_some_and(|column| {
             column >= last_input_line.trim_end().chars().count().saturating_add(1)
@@ -390,10 +478,16 @@ fn is_group_banner(line: &str) -> bool {
     false
 }
 
-/// Recognise a leading `path:LINE` (GNU, Clang) location, returning the line
-/// number and everything after it.
-fn split_location<'a>(line: &'a str, src: &str) -> Option<(usize, &'a str)> {
-    let rest = line.strip_prefix(src)?.strip_prefix(':')?;
+/// Recognise a leading `path:LINE` (FTLC, Clang, GCC) location, returning the
+/// line number and everything after it. Accepts both native and forward-slash
+/// forms on Windows.
+fn split_location<'a>(line: &'a str, src: &str, src_fwd: &str) -> Option<(usize, &'a str)> {
+    let after_path = line.strip_prefix(src).or_else(|| {
+        (src_fwd != src)
+            .then(|| line.strip_prefix(src_fwd))
+            .flatten()
+    })?;
+    let rest = after_path.strip_prefix(':')?;
     let end = rest.find(|c: char| !c.is_ascii_digit())?;
     let n: usize = rest[..end].parse().ok()?;
     Some((n, &rest[end..]))
@@ -534,6 +628,103 @@ mod tests {
         assert_eq!(
             remap(raw, "/tmp/x/in.c", "", 1, 1, &[], false).trim_end(),
             "cc1: warning while reading <input>"
+        );
+    }
+
+    #[test]
+    fn remaps_ftlc_unicode_gutters_and_strips_wrapper_notes_and_footers() {
+        let generated = "int main(void)\n    CS_PRINT((\n1 +\n    ));\n";
+        let raw = "/tmp/x/in.c:2:5: error: expected an expression but found ')'\n\
+                     2 │     CS_PRINT((\n\
+                       │     ^^^^^^^^\n\
+                       note: in expansion of macro 'CS_PRINT', defined here\n\
+                     1 │ #define CS_PRINT(x) CS_PRINT_WITH_BOUND(x, CS_STRING_BOUND(x))\n\
+                       │         --------\n\
+                   \n\
+                   1 error\n";
+        let mapped = remap(raw, "/tmp/x/in.c", generated, 3, 1, &[], true);
+        let got = drop_stale_warnings(&mapped);
+        assert_eq!(
+            got.trim_end(),
+            "<input>:1: error: expected expression at end of input"
+        );
+
+        let warn_raw = concat!(
+            "/tmp/x/in.c:10:1: warning: comparison of integers of different signs [-Wsign-compare]\n",
+            " 10 │ a > b;\n",
+            "    │ ^ old\n",
+            "\n",
+            "/tmp/x/in.c:42:1: warning: comparison of integers of different signs [-Wsign-compare]\n",
+            " 42 │ a < b;\n",
+            "    │ ^ new\n",
+            "    help: compare safely\n",
+            "\n",
+            "2 warnings\n",
+        );
+        let warn_mapped = remap(warn_raw, "/tmp/x/in.c", "", 42, 1, &[(10, 1)], false);
+        let only = only_new(&warn_mapped);
+        assert!(only.contains("<input>:1:1: warning:"), "{only}");
+        assert!(only.contains("  1 │ a < b;"), "{only}");
+        assert!(only.contains("help: compare safely"), "{only}");
+        assert!(!only.contains("a > b;"), "stale warning leaked: {only}");
+        assert!(
+            !only.contains("2 warnings"),
+            "summary footer leaked: {only}"
+        );
+
+        let fixit = "/tmp/x/in.c:42:1: error: use of undeclared identifier 'prinft'\n\
+                      42 │ prinft(\"hi\");\n\
+                         │ ^^^^^^ did you mean 'printf'?\n\
+                     \n\
+                     1 error; ftlc --fix fixes 1\n";
+        let fixit_mapped = drop_stale_warnings(&remap(fixit, "/tmp/x/in.c", "", 42, 1, &[], false));
+        assert!(
+            fixit_mapped.contains("did you mean 'printf'?"),
+            "{fixit_mapped}"
+        );
+        assert!(
+            !fixit_mapped.contains("ftlc --fix"),
+            "temp-file fix hint leaked: {fixit_mapped}"
+        );
+
+        let macro_notes = concat!(
+            "/tmp/x/in.c:42:1: error: use of undeclared identifier 'missing'\n",
+            " 42 │ CS_FOO(1)\n",
+            "    │ ^^^^^^ expanded here\n",
+            "    note: written here, in macro 'CS_FOO'\n",
+            " 10 │ #define CS_FOO(x) ((x) + missing)\n",
+            "    │                          -------\n",
+            "    note: written here, in macro 'CS_PRINT'\n",
+            "  2 │ #define CS_PRINT(x) CS_PRINT_WITH_BOUND(x, CS_STRING_BOUND(x))\n",
+            "    │         --------\n",
+            "\n",
+            "1 error\n",
+        );
+        let mapped_notes = drop_stale_warnings(&remap(
+            macro_notes,
+            "/tmp/x/in.c",
+            "",
+            42,
+            1,
+            &[(10, 1)],
+            false,
+        ));
+        assert!(
+            mapped_notes.contains("note: written here, in macro 'CS_FOO'"),
+            "user macro note was dropped: {mapped_notes}"
+        );
+        assert!(
+            !mapped_notes.contains("CS_PRINT"),
+            "internal macro note leaked: {mapped_notes}"
+        );
+    }
+
+    #[test]
+    fn maps_windows_paths_with_forward_slashes() {
+        let raw = "C:/Users/demo/Temp/input.c:42:5: error: 'y' undeclared";
+        assert_eq!(
+            remap(raw, r"C:\Users\demo\Temp\input.c", "", 40, 5, &[], false).trim_end(),
+            "<input>:3:5: error: 'y' undeclared"
         );
     }
 }

@@ -50,12 +50,12 @@ use crate::ui::Ui;
     disable_version_flag = true
 )]
 struct Args {
-    /// C compiler to use (default: $CC, then the first one found on PATH)
+    /// C compiler to use (default: $CC, then ftlc, clang, or gcc on PATH)
     #[arg(long, value_name = "PATH")]
     cc: Option<String>,
 
     /// Language standard, e.g. c11, c17, c23 (default: whatever the
-    /// compiler itself defaults to, e.g. gnu23 for current gcc)
+    /// compiler itself defaults to, e.g. gnu23 for ftlc/gcc)
     #[arg(long, value_name = "STD")]
     std: Option<String>,
 
@@ -272,7 +272,11 @@ fn main() -> Result<std::process::ExitCode> {
         language,
     };
 
-    let tc = toolchain::Toolchain::detect(args.cc.as_deref(), args.std.as_deref())?;
+    let tc = if args.resident {
+        toolchain::Toolchain::detect_for_resident(args.cc.as_deref(), args.std.as_deref())?
+    } else {
+        toolchain::Toolchain::detect(args.cc.as_deref(), args.std.as_deref())?
+    };
     let mut ev = Evaluator::new(tc, Duration::from_secs(args.timeout))?;
     if args.resident {
         ev.enable_resident()?;

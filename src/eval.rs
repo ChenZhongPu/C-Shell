@@ -1977,6 +1977,7 @@ fn describe_abnormal(st: &std::process::ExitStatus) -> Option<String> {
 #[cfg(windows)]
 fn describe_abnormal(st: &std::process::ExitStatus) -> Option<String> {
     // Windows has no signals; a fatal fault surfaces as an NTSTATUS exit code.
+    // FTLC's Windows runtime maps POSIX signals SIGABRT/SIGBUS to 0xC0F70080 + sig.
     let code = st.code()? as u32;
     Some(match code {
         0xC0000005 => i18n::text("windows-access-violation"),
@@ -1984,6 +1985,8 @@ fn describe_abnormal(st: &std::process::ExitStatus) -> Option<String> {
         0xC000001D => i18n::text("windows-illegal-instruction"),
         0xC00000FD => i18n::text("windows-stack-overflow"),
         0xC0000409 => i18n::text("windows-buffer-overrun"),
+        0xC0F70086 => i18n::text("signal-abrt"),
+        0xC0F70087 => i18n::text("signal-bus"),
         _ => return None,
     })
 }

@@ -1,5 +1,5 @@
 app-about = 交互式 C 语言 REPL
-arg-cc = 指定 C 编译器（默认依次检查 $CC 和 PATH）
+arg-cc = 指定 C 编译器（默认依次检查 $CC，以及 PATH 中的 ftlc、clang、gcc）
 arg-std = 指定 C 语言标准，例如 c11、c17、c23（默认使用编译器设置）
 arg-eval = 执行 CODE 后退出；可重复指定，失败时返回非零状态码
 arg-timeout = 每次编译或程序运行允许的最长秒数（默认：10）
@@ -227,12 +227,14 @@ windows-buffer-overrun = 检测到栈缓冲区溢出
 compiler-cannot-build = {$path}（无法构建可运行的程序）
 compiler-standard-unsupported = {$path}（不支持请求的标准 {$standard}）
 compiler-printer-unsupported = {$path}（当前模式无法编译值打印器）
+compiler-resident-ftlc-unsupported = {$path}（FTLC 不支持 --resident 所需的共享库；请不带 --resident 使用重放模式，或改用 clang/gcc）
+compiler-resident-unsupported = {$path}（无法构建 --resident 所需的共享库）
 compiler-not-found =
     未找到可用的 C 编译器（已尝试：{$tried}）。
     c-shell 需要能够编译其 C11 风格值打印器的语言模式。
-    请安装 gcc 或 clang，或使用 --cc <路径> 指定编译器。{$windows-note}
+    请安装 ftlc、clang 或 gcc，或使用 --cc <路径> 指定编译器。{$windows-note}
 compiler-windows-note =
-    在 Windows 上，请安装 WinLibs GCC（或其他 MinGW-w64 GCC），并将其 bin 目录加入 PATH。
+    在 Windows 上，请安装 FTLC，或 WinLibs GCC / MinGW-w64 Clang，并将其 bin 目录加入 PATH。
 compiler-default-std = 默认标准
 compiler-default-std-value = 默认标准 {$standard}
 compiler-auto-std = -std={$selected}，已自动提升：默认模式 {$default} 不支持 _Generic

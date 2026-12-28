@@ -4,13 +4,14 @@ Settled architecture decisions, the one big open problem, and the traps buried
 in the code that you must know about before changing it. README is for users;
 this file is for whoever develops the tool next.
 
-Status: v0.4.0 working, English/Chinese UI. The default test run includes unit
-and end-to-end smoke tests; a real-compiler performance benchmark is ignored
-by default. Verified locally on Linux with GCC 16.2.1 and Clang
-22.1.8. Native CI covers Linux GCC/Clang, macOS Clang and Windows WinLibs GCC;
-the Windows job also checks switching compilers. See `.github/workflows/ci.yml`
-for the exact matrix.
-Linux/macOS test jobs require working ASan and UBSan runtimes.
+Status: v0.4.0 working, English/Chinese UI. Supported compilers: FTLC (default
+when available), Clang, and GNU GCC across Linux, macOS, and Windows. The
+default test run includes unit and end-to-end smoke tests; a real-compiler
+performance benchmark is ignored by default. Native CI covers Linux
+FTLC/GCC/Clang, macOS Clang and Windows WinLibs GCC; the Windows job also
+checks switching compilers. See `.github/workflows/ci.yml` for the exact matrix.
+Linux GCC/Clang and macOS test jobs require working ASan and UBSan runtimes;
+Linux FTLC requires UBSan.
 
 ---
 
@@ -18,7 +19,7 @@ Linux/macOS test jobs require working ASan and UBSan runtimes.
 
 | Module | Responsibility |
 |---|---|
-| `toolchain.rs` | compiler detection, cached capability probing, GNU-style flags, default-std detection, `_Generic` floor |
+| `toolchain.rs` | compiler detection (`ftlc` → `clang` → `gcc`), cached capability probing, family flags, default-std detection, `_Generic` and resident shared-library probes |
 | `eval.rs` | trial-compile classification/rebinding, compile, run with timeout, crash diagnosis |
 | `editor.rs` | reedline integration: syntect highlighting, completion menu, multi-line validation, prompt |
 | `main.rs` | CLI, REPL, `-e`, redirected and piped-input modes |
@@ -328,18 +329,27 @@ feature-test macros and warnings (notably the deprecation and C11 removal of
 **Diagnostics must be remapped.** The compiler sees a generated file with a
 prelude and all earlier inputs above the new text; its line numbers are
 meaningless at the prompt. `errmap` rewrites locations attributable to the
-newest input and labels older/scaffolding locations as session context.
-Without that remapping, otherwise-correct diagnostics point at generated
-lines the user never typed.
+newest input (including both GCC/Clang ASCII `|` gutters and FTLC Unicode `│`
+gutters) and labels older/scaffolding locations as session context. Internal
+`CS_*` macro expansion notes (`in expansion of macro` and `written here, in
+macro`) and FTLC's trailing count/`--fix` summary footer are removed while
+user-defined macro notes survive. Without that remapping, otherwise-correct
+diagnostics point at generated lines the user never typed.
 
 **Successful capability probes are cached, but never trusted indefinitely.**
 Cold detection needs several compiler invocations; repeating those on every
-launch adds latency without adding information. `toolchain.rs` caches a
-successful result for seven days. Its key includes the canonical compiler
-path and file metadata, requested standard, c-shell version, and environment
-variables that affect driver/header/library/SDK resolution. Any mismatch,
-expiry or malformed cache entry falls back to the real probes; cache I/O is
-best effort and can never prevent startup.
+launch adds latency without adding information. `toolchain.rs` searches
+`--cc`, then `$CC`, then cross-platform PATH candidates `ftlc`, `clang`, `gcc`
+(with `.exe` variants on Windows), deduplicating by resolved lookup path rather
+than canonicalized target so `ccache`-style multicall symlinks stay distinct.
+The `_Generic` gate (`value_printer_ok`) compiles with the full `compile_args`
+vector (including FTLC's `--all-warnings`, `-fno-diagnostics-color`, and Unix
+`-lm`) so flag incompatibilities fail at detection time instead of on `In [1]`.
+Successful results are cached for seven days under a key covering the invoked
+path, canonical target metadata, requested standard, resident shared-library
+requirement, c-shell version, and relevant environment variables (including
+`FTLC_REQUIRE_LEVEL`). Any mismatch, expiry or malformed cache entry falls back
+to the real probes; cache I/O is best effort and can never prevent startup.
 
 ---
 
@@ -432,7 +442,11 @@ replacing that compiler.
   compiling. That is what makes journal recovery safe without a stdin tape.
 - Changing `%cc` clears the resident session so one session uses one compiler
   and, on Windows, one C runtime. Each Windows step exports a flush helper that
-  runs in the same C runtime as the step.
+  runs in the same C runtime as the step. Resident detection (`detect_for_resident`)
+  skips FTLC (which writes static executables without shared libraries) and
+  verifies shared-library linking (`probe_shared_library`) with the exact
+  platform flags before accepting a compiler; explicit `--cc ftlc` or `%cc ftlc`
+  in resident mode fails cleanly without clearing an active session.
 - `%check` is unavailable in resident mode. It is rejected before backend
   detection, because the replay-based instrumented evaluator cannot inspect
   the resident runner's live state.

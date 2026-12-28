@@ -33,7 +33,7 @@
 
 ## Resident mode (`--resident`)
 
-- **Experimental.** Windows requires a MinGW-w64 compiler such as WinLibs GCC or Clang; `cl.exe` and `clang-cl` are not supported.
+- **Experimental.** Resident mode compiles each step to a shared library, so it requires Clang or GCC (WinLibs/MinGW-w64 on Windows); FTLC writes static executables without shared libraries and is skipped automatically when `--resident` is used (`--cc ftlc` and `%cc ftlc` are rejected in resident mode). `cl.exe` and `clang-cl` are not supported.
 - **`%check` is unavailable.** Resident mode rejects runtime checks before probing or executing code; restart without `--resident` to use them.
 - **Changing compilers clears the resident session.** `%cc` resets the state when the selected compiler changes; `%std` keeps it.
 - **No variable-length arrays.** Their size cannot be recovered from a declaration, so steps compile with `-Werror=vla`.
@@ -51,8 +51,9 @@
 
 - **Process cleanup follows the launched process tree.** On Unix, the process group is killed when each run ends; a child that explicitly creates a new session with `setsid` can still escape. On Windows, each run is contained in a Job Object that is closed when the run ends.
 - **No session save/load.** The input history is bounded (up to 1000 lines) within the current process memory/file session, but session state cannot be saved to a file or loaded across launches.
-- **Windows uses WinLibs; MSVC is not supported.** c-shell drives MinGW-w64 GCC or Clang on Windows, and release binaries are built for `x86_64-pc-windows-gnu`. Put the toolchain's `bin` directory on `PATH`. `cl.exe` and `clang-cl` are not supported.
+- **Supported compilers are FTLC, Clang, and GCC; MSVC is not supported.** In replay mode, c-shell prefers FTLC when available and falls back to Clang and GCC across Linux, macOS, and Windows. On Windows, install FTLC (standalone PE binaries) or WinLibs/MinGW-w64 GCC/Clang with its `bin` directory on `PATH`; release binaries are built for `x86_64-pc-windows-gnu`. `cl.exe` and `clang-cl` are not supported. On FTLC, `%check` supports UndefinedBehaviorSanitizer (`-fsanitize=undefined`) but not AddressSanitizer.
 - **Windows verification uses native WinLibs CI.** The Windows job runs the end-to-end tests with GCC, including resident mode, and checks switching to Clang. Other Windows compiler configurations are not covered by the full suite.
   Runtime-check execution tests skip when sanitizer runtimes are unavailable;
-  Linux/macOS jobs require both ASan and UBSan. Resident `%check` rejection is
-  tested on all supported platforms.
+  Linux GCC/Clang and macOS jobs require both ASan and UBSan, and Linux FTLC
+  requires UBSan. Resident `%check` rejection is tested on all supported
+  platforms.

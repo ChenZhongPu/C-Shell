@@ -67,8 +67,9 @@ Out[5]: 1
 
 ## 主要特点
 
-- **由你的编译器给出答案。** GNU GCC（Windows 上为 WinLibs）、LLVM Clang
-  和 Apple Clang 决定语言规则、ABI 行为、警告与错误。
+- **由你的编译器给出答案。** 支持 **[FTLC](https://github.com/rysana-os/ftlc)**
+  （推荐，检测到时默认优先，单进程极速编译）、LLVM/Apple Clang 和 GNU GCC
+  （Windows 上为 WinLibs），由真实编译器决定语言规则、ABI 行为、警告与错误。
 - **有状态的 C 会话。** 声明、语句、函数和类型可供后续输入使用，同时保留
   C 本身的作用域规则。
 - **适合交互输入。** 提供语法高亮、补全、会话内历史、智能续行缩进、右花括号
@@ -96,11 +97,41 @@ c-shell 会把当前输入与会话状态重新组装成完整 C 程序，然后
 
 ## 安装
 
-构建需要 Rust 工具链；运行时需要 GNU GCC、LLVM Clang 或 Apple Clang。
-Windows 上请使用 WinLibs GCC（或其他 MinGW-w64 GCC），并将其 `bin` 目录
-加入 `PATH`；不支持 MSVC。WinLibs 随附的 `clang` 同样以 MinGW-w64 为目标，
-可通过同一套 GNU 风格命令行使用。Windows CI 使用 GCC 运行测试，并验证切换到
-Clang；不支持 `clang-cl`。其他编译器不在当前支持和测试范围内。
+构建需要 Rust 工具链；运行时支持以下三个编译器：
+**[FTLC](https://github.com/rysana-os/ftlc)（推荐）**、Clang（LLVM 或 Apple
+Clang）与 GNU GCC。其他编译器不在当前支持和测试范围内。
+
+> [!TIP]
+> **日常交互式使用推荐安装 FTLC。** c-shell 每次求值都会调用真实编译器重新构建，
+> FTLC 采用单进程直出机器码的架构，可显著缩短每次输入的等待时间；默认即支持
+> C23（`gnu23`）并自带完整运行时与数学库，在 Windows 上也无需额外配置
+> MinGW/WinLibs。只要 `ftlc` 位于 `PATH` 中，c-shell 就会默认优先选用，未安装
+> 时自动回退到 `clang` 或 `gcc`（`--resident` 常驻模式需要共享库，也会自动回退
+> 到 `clang` 或 `gcc`）。
+
+### 安装 C 编译器
+
+**推荐 — FTLC**（Linux、Apple Silicon macOS、Windows x64）：
+
+```sh
+# Linux / macOS
+curl -fsSL https://ftlc.sh | bash
+export PATH="$HOME/.ftlc/bin:$PATH"   # 建议写入 ~/.bashrc 或 ~/.zshrc
+```
+
+```powershell
+# Windows (PowerShell) —— 安装到 %LOCALAPPDATA%\ftlc\bin 并自动加入 PATH
+irm https://ftlc.sh/install.ps1 | iex
+```
+
+**回退选项 — Clang 或 GCC：**
+- **Linux / macOS**：通过系统包管理器或 Xcode Command Line Tools 安装 `clang`
+  或 `gcc`。
+- **Windows**：安装 WinLibs GCC（或其他 MinGW-w64 GCC/Clang），并将其 `bin`
+  目录加入 `PATH`；不支持 MSVC（`cl.exe`）与 `clang-cl`。Windows CI 使用 GCC
+  运行测试，并验证切换到 Clang。
+
+### 安装 c-shell
 
 从 crates.io 安装：
 
@@ -114,9 +145,11 @@ cargo install c-shell
 cargo install --path .
 ```
 
-使用 `--cc` 时只尝试指定的编译器。否则，c-shell 会先检查 `$CC`，再检查
-PATH：Unix 上依次尝试 `cc`、`gcc`、`clang`；Windows 上尝试 `gcc`、
-`clang`、`cc`。
+使用 `--cc` 时只尝试指定的编译器。否则，c-shell 会先检查 `$CC`，再按跨平台
+优先级依次检查 PATH 中的 `ftlc`、`clang`、`gcc`（Windows 同时尝试 `.exe`
+后缀），未找到或探测失败时自动回退到下一个编译器。在 `--resident` 模式下，
+由于 FTLC 仅生成静态可执行文件且不支持共享库，自动检测会跳过 `ftlc` 并回退到
+`clang` 或 `gcc`。
 
 `--cc` 和 `$CC` 必须是单个可执行文件名称或路径，不能是包含参数的 Shell
 命令。c-shell 会通过实际编译探测能力，而不是从版本字符串推断。例如 macOS
@@ -126,12 +159,12 @@ PATH：Unix 上依次尝试 `cc`、`gcc`、`clang`；Windows 上尝试 `gcc`、
 常用启动参数：
 
 ```sh
-c-shell                              # 自动检测编译器
+c-shell                              # 自动检测编译器：ftlc（默认）→ clang → gcc
 c-shell --cc clang --std c23         # 指定编译器与语言标准
 c-shell --timeout 30                 # 每次编译或程序运行最多 30 秒
 c-shell --lang zh                    # 强制使用中文界面
 c-shell --lang en                    # 强制使用英文界面
-c-shell --resident                   # 使用常驻进程保存会话状态
+c-shell --resident                   # 使用常驻进程保存会话状态（使用 clang/gcc）
 c-shell --web                        # 在本机打开浏览器终端
 c-shell --web --no-open              # 只显示本机网址，不自动打开
 c-shell -e 'sizeof(long)'            # 求值后退出
@@ -165,8 +198,8 @@ xterm.js 终端。因此补全、颜色、多行编辑、Ctrl-C，以及 `scanf`
 随机 URL 是额外的本机防护，不应把它分享给不可信的
 本机进程或用户。
 
-语言标准默认跟随**编译器自身的默认模式**，例如 GCC 16 可能是 gnu23，
-Clang 22 可能是 gnu17，实际结果会显示在启动横幅中。使用 `--std c17`
+语言标准默认跟随**编译器自身的默认模式**，例如 FTLC 和 GCC 16 可能是
+gnu23，Clang 22 可能是 gnu17，实际结果会显示在启动横幅中。使用 `--std c17`
 可以在启动时指定标准，也可以在会话中使用 `%std c17` 或 `%std default`。
 
 有一个例外：如果编译器默认模式不能编译 `_Generic`，c-shell 会依次尝试
@@ -199,8 +232,8 @@ c-shell 会生成自己的 `main`，用于承载会话局部变量和值输出�
 部分 macOS SDK 并不提供该头文件。使用 `%header` 可以查看准确的受保护
 include 块。
 
-Unix 构建会链接 `-lm`；Windows 数学函数来自 C 运行库。GNU 风格的
-GCC/Clang 驱动使用 `-Wall -Wextra`。
+Unix 下使用 GCC/Clang 会链接 `-lm`；FTLC 在各平台都自带数学运行时，Windows
+MinGW 数学函数来自 C 运行库。三个受支持的编译器驱动均使用 `-Wall -Wextra`。
 
 ### 重复声明与重新定义
 
@@ -278,8 +311,9 @@ In [2]: %check 1 + 2
 
 `--address` 检查内存访问错误，`--undefined` 检查受支持的未定义行为。
 默认使用当前环境可用的检查器；显式请求的检查器不可用时会报错，不会静默地
-执行未检查的代码。不依赖 Clang，具体支持取决于编译器、目标平台和运行库。
-相关提示暂时仅英文，工具链原始报告保留其自身语言。
+执行未检查的代码。不依赖 Clang，具体支持取决于编译器、目标平台和运行库
+（FTLC 支持 `--undefined` / UBSan，不支持 ASan；Clang 与 GCC 在具备运行库时
+可同时支持 ASan 与 UBSan）。相关提示暂时仅英文，工具链原始报告保留其自身语言。
 
 无论检查成功或失败，本次代码都不会保留到会话，也不消耗输入编号。已有会话会在
 检查进程中重放，因此报告可能指向历史代码，而非当前代码。只显示简短说明，
@@ -483,7 +517,7 @@ Tab 会补全 Magic 命令、C 关键字、常用标准库名称，以及长度�
 ## 工作原理
 
 c-shell 会重新组装会话，并把完整 C 文件交给真实宿主编译器
-（GNU GCC，Windows 上为 WinLibs；或 LLVM/Apple Clang）。
+（默认优先使用 FTLC，不可用时回退到 LLVM/Apple Clang 或 GNU GCC / Windows WinLibs）。
 
 直接调用的 `scanf`、`getchar`、`getc(stdin)`、`fgetc(stdin)` 和
 `fgets(..., stdin)` 会在重放时复用输入记录。字符串与字符的值预览会转义
@@ -498,8 +532,9 @@ c-shell 会重新组装会话，并把完整 C 文件交给真实宿主编译器
 ### 常驻模式（实验性）
 
 使用 `--resident` 时，变量保存在独立的常驻进程中，每次输入编译为动态库并
-加载执行。崩溃、超时或中断后，已完成的步骤会重放以恢复状态。Linux、macOS
-以及 Windows 上的 WinLibs GCC 和 Clang 均可使用此模式。
+加载执行。崩溃、超时或中断后，已完成的步骤会重放以恢复状态。由于 FTLC
+不支持共享库，常驻模式在 Linux、macOS 以及 Windows（WinLibs）上使用 Clang 或
+GCC，自动检测时会自动跳过 FTLC。
 
 常驻模式目前不支持 `%check`、变长数组和标准输入；使用 `%cc` 更换编译器会清空会话。
 变量引用在预处理后按作用域解析，保留结构体成员和局部声明的 C 语义。这会为
