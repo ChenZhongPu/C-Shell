@@ -125,7 +125,11 @@ irm https://ftlc.sh/install.ps1 | iex
 - **Linux:** install `clang` / `clang-tools` (LLVM 18+ ships `clang-repl`).
 - **macOS:** `brew install llvm` (Xcode Command Line Tools omits `clang-repl`;
   put Homebrew LLVM's `bin` on `PATH` or pass `--cc /path/to/clang-repl`).
-- **Windows:** install an official LLVM release containing `clang-repl.exe`.
+- **Windows:** install `mingw-w64-clang-x86_64-clang` via MSYS2 CLANG64
+  (bundles `clang-repl.exe` with C standard headers) and add
+  `C:\msys64\clang64\bin` to `PATH`; or use an official LLVM release alongside
+  Visual Studio Build Tools / Windows SDK (`llvm-mingw` does not ship
+  `clang-repl.exe`).
 
 ### 2. Install c-shell
 

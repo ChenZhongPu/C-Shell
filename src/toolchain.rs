@@ -101,6 +101,23 @@ fn parse_std_probe(out: &str) -> Option<String> {
     Some(format!("{prefix}{n}"))
 }
 
+/// Parse the `CS_STD <__STDC_VERSION__> <gnu>` line emitted by
+/// `CLANG_REPL_VERSION_PROBE`. Non-`libedit` builds of `clang-repl` (notably
+/// Windows) print `"clang-repl> "` prompts to stdout even when piped, so scan
+/// for the explicit marker rather than assuming the numbers start at byte 0.
+fn parse_clang_repl_std_probe(out: &str) -> Option<String> {
+    let mut rest = out;
+    while let Some((_, after)) = rest.split_once("CS_STD") {
+        if after.starts_with(char::is_whitespace)
+            && let Some(std) = parse_std_probe(after)
+        {
+            return Some(std);
+        }
+        rest = after;
+    }
+    None
+}
+
 /// Same probe compiled inside an incremental `clang-repl` `#include` unit.
 const CLANG_REPL_VERSION_PROBE: &str = r#"#include <stdio.h>
 __attribute__((constructor)) static void cs_probe_std(void) {
@@ -112,7 +129,7 @@ __attribute__((constructor)) static void cs_probe_std(void) {
 #ifdef __STRICT_ANSI__
     gnu = 0;
 #endif
-    printf("%ld %d\n", v, gnu);
+    printf("CS_STD %ld %d\n", v, gnu);
     fflush(stdout);
 }
 "#;
@@ -360,7 +377,73 @@ fn banner_of(path: &Path) -> Result<String> {
     Ok(e)
 }
 
-fn clang_repl_banner_of(path: &Path) -> Result<String> {
+struct ClangReplBanner {
+    version: String,
+    looks_like_repl: bool,
+}
+
+struct ClangReplProbe {
+    stdout: String,
+    stderr: String,
+}
+
+fn looks_like_clang_repl(path: &Path, first: &str, second: Option<&str>) -> bool {
+    let stem_is_repl = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("clang-repl"));
+    if stem_is_repl {
+        return true;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    if first_lower.contains("clang-repl") {
+        return true;
+    }
+    // Official LLVM `clang-repl --version` prints `LLVM (http://llvm.org/):`
+    // followed by `LLVM version ...`, and Debian/Ubuntu builds print
+    // `Ubuntu LLVM version ...`. Regular `clang` drivers include `clang` on
+    // the first line (`clang version ...`, `Apple clang version ...`).
+    if first_lower.contains("llvm") && !first_lower.contains("clang") {
+        return true;
+    }
+    second.is_some_and(|line| line.to_ascii_lowercase().contains("llvm version"))
+}
+
+fn summarize_clang_repl_stderr(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    for needle in ["fatal error:", "JIT session error:", "LLVM ERROR:"] {
+        if let Some(found) = lines
+            .iter()
+            .find_map(|line| line.find(needle).map(|idx| line[idx..].trim().to_string()))
+        {
+            return Some(found);
+        }
+    }
+    if let Some(found) = lines.iter().find_map(|line| {
+        if *line == "error: Parsing failed." {
+            return None;
+        }
+        line.find("error:")
+            .map(|idx| line[idx..].trim().to_string())
+    }) {
+        return Some(found);
+    }
+    lines
+        .iter()
+        .copied()
+        .find(|line| !line.starts_with("In file included from "))
+        .or_else(|| lines.first().copied())
+        .map(str::to_string)
+}
+
+fn clang_repl_banner_of(path: &Path) -> Result<ClangReplBanner> {
     let mut cmd = Command::new(path);
     cmd.arg("--version");
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -378,33 +461,51 @@ fn clang_repl_banner_of(path: &Path) -> Result<String> {
     if first.is_empty() {
         bail!("{} produced no version output", path.display());
     }
-    if first.to_ascii_lowercase().contains("clang-repl") {
-        Ok(first.to_string())
+    let version = if first.to_ascii_lowercase().contains("clang-repl") {
+        first.to_string()
     } else if let Some(ver) = second.filter(|line| line.to_ascii_lowercase().contains("llvm")) {
-        Ok(format!("clang-repl ({ver})"))
+        format!("clang-repl ({ver})")
     } else {
-        Ok(format!("clang-repl ({first})"))
-    }
+        format!("clang-repl ({first})")
+    };
+    Ok(ClangReplBanner {
+        version,
+        looks_like_repl: looks_like_clang_repl(path, first, second),
+    })
 }
 
-fn clang_repl_probe_run(path: &Path, args: &[String], body: &str) -> Option<String> {
-    let dir = tempfile::tempdir().ok()?;
+fn clang_repl_probe_run(
+    path: &Path,
+    args: &[String],
+    body: &str,
+) -> std::result::Result<ClangReplProbe, String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("cannot create temp dir: {e}"))?;
     let src = dir.path().join("probe.c");
-    std::fs::write(&src, body).ok()?;
+    std::fs::write(&src, body).map_err(|e| format!("cannot write probe source: {e}"))?;
     let mut cmd = Command::new(path);
     cmd.current_dir(dir.path())
         .env("LLVM_DISABLE_SYMBOLIZATION", "1")
         .args(args);
     let script = format!("{}\n%quit\n", include_directive(&src));
-    let cap = proc::run_with_input(&mut cmd, PROBE_TIMEOUT, script.as_bytes()).ok()?;
-    if !cap.status.is_some_and(|st| st.success()) {
-        return None;
+    let cap = proc::run_with_input(&mut cmd, PROBE_TIMEOUT, script.as_bytes())
+        .map_err(|e| format!("failed to run: {e}"))?;
+    let Some(status) = cap.status else {
+        return Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs()));
+    };
+    let stderr = String::from_utf8_lossy(&cap.stderr).into_owned();
+    if !status.success() {
+        return Err(
+            summarize_clang_repl_stderr(&stderr).unwrap_or_else(|| format!("exited with {status}"))
+        );
     }
-    let stderr = String::from_utf8_lossy(&cap.stderr);
-    if stderr.contains("error:") {
-        return None;
+    if stderr.contains("error:") || stderr.contains("LLVM ERROR:") {
+        return Err(summarize_clang_repl_stderr(&stderr)
+            .unwrap_or_else(|| "clang-repl reported an error".to_string()));
     }
-    Some(String::from_utf8_lossy(&cap.stdout).into_owned())
+    Ok(ClangReplProbe {
+        stdout: String::from_utf8_lossy(&cap.stdout).into_owned(),
+        stderr,
+    })
 }
 
 impl Toolchain {
@@ -510,7 +611,7 @@ impl Toolchain {
                     continue;
                 }
             }
-            if tc.std.is_empty() && !tc.value_printer_ok() {
+            if tc.std.is_empty() && tc.check_value_printer().is_err() {
                 // The default mode cannot host the value printer. Force the
                 // oldest std that can, and own up to it via `auto_std`.
                 for cand in ["c17", "c11"] {
@@ -525,11 +626,15 @@ impl Toolchain {
             // expression ever prints a value, which reads as "the tool is
             // broken" with no hint why. A compiler that cannot reach it in
             // any mode is disqualified outright, not limped along with.
-            if !tc.value_printer_ok() {
-                tried.push(i18n::text_with(
+            if let Err(detail) = tc.check_value_printer() {
+                let mut reason = i18n::text_with(
                     "compiler-printer-unsupported",
                     &[("path", tc.path.display().to_string())],
-                ));
+                );
+                if let Some(detail) = detail {
+                    reason.push_str(&format!(" — {detail}"));
+                }
+                tried.push(reason);
                 continue;
             }
             store_cached(&tc, std, resident);
@@ -537,9 +642,14 @@ impl Toolchain {
         }
 
         if resident {
+            let windows_note = if cfg!(windows) {
+                format!("\n{}", i18n::text("compiler-resident-windows-note"))
+            } else {
+                String::new()
+            };
             bail!(i18n::text_with(
                 "compiler-resident-not-found",
-                &[("tried", tried.join(", "))],
+                &[("tried", tried.join(", ")), ("windows-note", windows_note)],
             ))
         }
         let windows_note = if cfg!(windows) {
@@ -555,21 +665,39 @@ impl Toolchain {
 
     fn probe_candidate(path: PathBuf, resident: bool) -> std::result::Result<Self, String> {
         if resident {
-            let version =
+            let banner =
                 clang_repl_banner_of(&path).map_err(|e| format!("{} ({e:#})", path.display()))?;
             let base_args = vec!["--Xcc=-xc".to_string()];
-            let default_std = clang_repl_probe_run(&path, &base_args, CLANG_REPL_VERSION_PROBE)
-                .and_then(|out| parse_std_probe(&out))
-                .ok_or_else(|| {
-                    i18n::text_with(
-                        "compiler-resident-requires-clang-repl",
-                        &[("path", path.display().to_string())],
-                    )
-                })?;
+            let default_std =
+                match clang_repl_probe_run(&path, &base_args, CLANG_REPL_VERSION_PROBE) {
+                    Ok(probe) => match parse_clang_repl_std_probe(&probe.stdout) {
+                        Some(std) => std,
+                        None if banner.looks_like_repl => {
+                            let reason = summarize_clang_repl_stderr(&probe.stderr)
+                                .unwrap_or_else(|| "probe did not report C standard".to_string());
+                            return Err(format!("{} ({reason})", path.display()));
+                        }
+                        None => {
+                            return Err(i18n::text_with(
+                                "compiler-resident-requires-clang-repl",
+                                &[("path", path.display().to_string())],
+                            ));
+                        }
+                    },
+                    Err(reason) if banner.looks_like_repl => {
+                        return Err(format!("{} ({reason})", path.display()));
+                    }
+                    Err(_) => {
+                        return Err(i18n::text_with(
+                            "compiler-resident-requires-clang-repl",
+                            &[("path", path.display().to_string())],
+                        ));
+                    }
+                };
             return Ok(Toolchain {
                 path,
                 family: Family::ClangRepl,
-                version,
+                version: banner.version,
                 std: String::new(),
                 default_std: Some(default_std),
                 auto_std: false,
@@ -690,7 +818,10 @@ impl Toolchain {
     fn supports_std(&self, std: &str) -> bool {
         if self.family == Family::ClangRepl {
             let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={std}")];
-            return clang_repl_probe_run(&self.path, &args, CLANG_REPL_VERSION_PROBE).is_some();
+            return clang_repl_probe_run(&self.path, &args, CLANG_REPL_VERSION_PROBE)
+                .ok()
+                .and_then(|probe| parse_clang_repl_std_probe(&probe.stdout))
+                .is_some();
         }
         let flag = format!("-std={std}");
         self.probe(&[&flag], "int main(void){return 0;}")
@@ -701,30 +832,32 @@ impl Toolchain {
     /// pass? Probing the full argument vector rejects incompatible drivers or
     /// missing flags (such as FTLC's `--all-warnings` or Unix `-lm`) at
     /// detection time instead of on the user's first evaluation.
-    fn value_printer_ok(&self) -> bool {
+    fn check_value_printer(&self) -> std::result::Result<(), Option<String>> {
         if self.family == Family::ClangRepl {
-            return clang_repl_probe_run(
+            return match clang_repl_probe_run(
                 &self.path,
                 &self.clang_repl_args(),
                 CLANG_REPL_VALUE_PRINTER_PROBE,
-            )
-            .is_some_and(|out| out.contains("CS_PROBE_OK"));
+            ) {
+                Ok(probe) if probe.stdout.contains("CS_PROBE_OK") => Ok(()),
+                Ok(probe) => Err(summarize_clang_repl_stderr(&probe.stderr)),
+                Err(reason) => Err(Some(reason)),
+            };
         }
-        let dir = match tempfile::tempdir() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
+        let dir = tempfile::tempdir().map_err(|_| None)?;
         let src = dir.path().join("probe.c");
-        if std::fs::write(&src, VALUE_PRINTER_PROBE).is_err() {
-            return false;
-        }
+        std::fs::write(&src, VALUE_PRINTER_PROBE).map_err(|_| None)?;
         let exe = dir
             .path()
             .join(format!("probe{}", std::env::consts::EXE_SUFFIX));
         let mut cmd = Command::new(&self.path);
         cmd.current_dir(dir.path());
         cmd.args(self.compile_args(&src, &exe));
-        probe_output(&mut cmd).is_some_and(|c| c.status.is_some_and(|st| st.success()))
+        if probe_output(&mut cmd).is_some_and(|c| c.status.is_some_and(|st| st.success())) {
+            Ok(())
+        } else {
+            Err(None)
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -803,6 +936,150 @@ mod tests {
     fn rejects_garbage() {
         assert_eq!(parse_std_probe(""), None);
         assert_eq!(parse_std_probe("not numbers\n"), None);
+    }
+
+    #[test]
+    fn parses_clang_repl_std_probe_with_windows_line_editor_prompts() {
+        assert_eq!(
+            parse_clang_repl_std_probe("clang-repl> CS_STD 201710 1\r\nclang-repl> \r\n")
+                .as_deref(),
+            Some("gnu17")
+        );
+        assert_eq!(
+            parse_clang_repl_std_probe("CS_STD 202311 0\n").as_deref(),
+            Some("c23")
+        );
+        assert_eq!(
+            parse_clang_repl_std_probe("clang-repl> \r\nclang-repl> \r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn recognizes_clang_repl_separately_from_other_compilers() {
+        assert!(looks_like_clang_repl(
+            Path::new(r"C:\Program Files\LLVM\bin\clang-repl.exe"),
+            "LLVM (http://llvm.org/):",
+            Some("LLVM version 21.1.0"),
+        ));
+        assert!(looks_like_clang_repl(
+            Path::new("/usr/bin/clang-repl-18"),
+            "Ubuntu LLVM version 18.1.3",
+            Some("Optimized build."),
+        ));
+        assert!(looks_like_clang_repl(
+            Path::new("/tmp/custom-wrapper"),
+            "LLVM (http://llvm.org/):",
+            Some("LLVM version 23.1.7"),
+        ));
+        assert!(!looks_like_clang_repl(
+            Path::new("/usr/bin/clang"),
+            "clang version 23.1.7",
+            Some("Target: x86_64-pc-linux-gnu"),
+        ));
+        assert!(!looks_like_clang_repl(
+            Path::new("/usr/bin/gcc"),
+            "gcc (GCC) 16.2.1 20260810",
+            Some("Copyright (C) 2026 Free Software Foundation, Inc."),
+        ));
+        assert!(!looks_like_clang_repl(
+            Path::new("/tmp/ftlc"),
+            "ftlc 0.4.28 (x64-linux)",
+            None,
+        ));
+    }
+
+    #[test]
+    fn summarizes_clang_repl_probe_errors() {
+        let missing_stdio = "\
+In file included from <<< inputs >>>:1:
+In file included from input_line_1:1:
+C:/Temp/probe.c:1:10: fatal error: 'stdio.h' file not found
+    1 | #include <stdio.h>
+      |          ^~~~~~~~~
+error: Parsing failed.
+";
+        assert_eq!(
+            summarize_clang_repl_stderr(missing_stdio).as_deref(),
+            Some("fatal error: 'stdio.h' file not found")
+        );
+        let jit_err = "\
+JIT session error: Symbols not found: [ __acrt_iob_func ]
+error: Failed to materialize symbols: { (main, { cs_probe_std }) }
+";
+        assert_eq!(
+            summarize_clang_repl_stderr(jit_err).as_deref(),
+            Some("JIT session error: Symbols not found: [ __acrt_iob_func ]")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resident_probe_accepts_prompted_stdout_and_surfaces_real_clang_repl_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            path
+        };
+
+        // Simulates Windows `clang-repl.exe` where LLVM's non-libedit
+        // LineEditor prints `clang-repl> ` before each piped line.
+        let win_repl = write_script(
+            "clang-repl-win-sim",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               printf 'LLVM (http://llvm.org/):\\n  LLVM version 21.1.0\\n'\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             printf 'clang-repl> CS_STD 201710 1\\r\\nclang-repl> \\r\\n'\n",
+        );
+        let tc = Toolchain::probe_candidate(win_repl, true).expect("prompted clang-repl");
+        assert_eq!(tc.family, Family::ClangRepl);
+        assert_eq!(tc.default_std.as_deref(), Some("gnu17"));
+        assert_eq!(tc.version, "clang-repl (LLVM version 21.1.0)");
+
+        // Simulates a real `clang-repl` failing to find `<stdio.h>` (e.g.
+        // Windows without MSVC/Windows SDK headers): must surface the actual
+        // diagnostic instead of claiming the binary is not clang-repl.
+        let broken_repl = write_script(
+            "clang-repl-broken",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               printf 'LLVM (http://llvm.org/):\\n  LLVM version 21.1.0\\n'\n\
+               exit 0\n\
+             fi\n\
+             cat >/dev/null\n\
+             printf \"In file included from <<< inputs >>>:1:\\nprobe.c:1:10: fatal error: 'stdio.h' file not found\\nerror: Parsing failed.\\n\" >&2\n\
+             exit 0\n",
+        );
+        let err = Toolchain::probe_candidate(broken_repl, true)
+            .expect_err("broken clang-repl should fail");
+        assert!(
+            err.contains("fatal error: 'stdio.h' file not found"),
+            "{err}"
+        );
+        assert!(!err.contains("--resident"), "{err}");
+
+        // A non-clang-repl compiler still gets the explicit no-fallback error.
+        let fake_gcc = write_script(
+            "gcc",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               printf 'gcc (GCC) 14.2.0\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf 'gcc: error: unrecognized command-line option --Xcc=-xc\\n' >&2\n\
+             exit 1\n",
+        );
+        let err = Toolchain::probe_candidate(fake_gcc, true)
+            .expect_err("non-clang-repl should be rejected");
+        assert!(err.contains("--resident"), "{err}");
+        assert!(err.contains("clang-repl"), "{err}");
     }
 
     #[test]

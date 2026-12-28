@@ -260,7 +260,7 @@ impl ReplProcess {
             );
         }
         let err = String::from_utf8_lossy(&init.err);
-        if err.contains("error:") {
+        if err.contains("error:") || err.contains("LLVM ERROR:") {
             bail!("clang-repl failed while loading prelude:\n{}", err.trim());
         }
         Ok(repl)
@@ -837,7 +837,7 @@ impl Resident {
                 }
             } else {
                 let err = String::from_utf8_lossy(&res.err);
-                if err.contains("error:") {
+                if err.contains("error:") || err.contains("LLVM ERROR:") {
                     return false;
                 }
             }
@@ -880,7 +880,8 @@ impl Resident {
         let cmd = include_directive(&path);
         let timeout = ctx.timeout;
         let res = self.ensure_repl(ctx)?.exec(&cmd, timeout);
-        if matches!(res.end, End::Done) && !String::from_utf8_lossy(&res.err).contains("error:") {
+        let err = String::from_utf8_lossy(&res.err);
+        if matches!(res.end, End::Done) && !err.contains("error:") && !err.contains("LLVM ERROR:") {
             self.journal.retain(|entry| !entry.aggregate_printer);
             self.journal.push(JournalEntry {
                 path,

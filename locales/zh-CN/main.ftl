@@ -231,7 +231,9 @@ compiler-resident-requires-clang-repl = {$path}（--resident 需要 clang-repl�
 compiler-resident-not-found =
     --resident 常驻模式需要 clang-repl（已尝试：{$tried}）。
     --resident 模式不会回退到其他编译器。
-    请安装 LLVM clang-repl、通过 --cc 指定 clang-repl 路径，或不带 --resident 运行重放模式。
+    请安装 LLVM clang-repl、通过 --cc 指定 clang-repl 路径，或不带 --resident 运行重放模式。{$windows-note}
+compiler-resident-windows-note =
+    在 Windows 上，建议通过 MSYS2 CLANG64（mingw-w64-clang-x86_64-clang）安装自带 C 标准库头文件的 clang-repl，或在安装官方 LLVM 时同时安装 Visual Studio Build Tools / Windows SDK（llvm-mingw 不包含 clang-repl）。
 compiler-not-found =
     未找到可用的 C 编译器（已尝试：{$tried}）。
     c-shell 需要能够编译其 C11 风格值打印器的语言模式。

@@ -241,7 +241,9 @@ compiler-resident-requires-clang-repl = {$path} (--resident requires clang-repl;
 compiler-resident-not-found =
     clang-repl is required for --resident mode (tried: {$tried}).
     c-shell does not fall back to another compiler in --resident mode.
-    Install LLVM clang-repl, point --cc at a clang-repl binary, or run without --resident to use replay mode.
+    Install LLVM clang-repl, point --cc at a clang-repl binary, or run without --resident to use replay mode.{$windows-note}
+compiler-resident-windows-note =
+    On Windows, install clang-repl via MSYS2 CLANG64 (mingw-w64-clang-x86_64-clang) for bundled C headers, or install official LLVM alongside Visual Studio Build Tools / Windows SDK (llvm-mingw does not ship clang-repl).
 compiler-not-found =
     no usable C compiler found (tried: {$tried}).
     c-shell requires a mode capable of its C11-style value printer.

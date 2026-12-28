@@ -119,7 +119,10 @@ irm https://ftlc.sh/install.ps1 | iex
 - **Linux**：安装 `clang` / `clang-tools`（LLVM 18+ 内含 `clang-repl`）。
 - **macOS**：`brew install llvm`（Xcode Command Line Tools 不含 `clang-repl`，
   安装后将 Homebrew LLVM 的 `bin` 加入 `PATH` 或使用 `--cc <路径>`）。
-- **Windows**：安装包含 `clang-repl.exe` 的官方 LLVM 发行版。
+- **Windows**：推荐通过 MSYS2 CLANG64 安装 `mingw-w64-clang-x86_64-clang`（自带
+  `clang-repl.exe` 与 C 标准库头文件）并将 `C:\msys64\clang64\bin` 加入
+  `PATH`；或安装官方 LLVM 并配合 Visual Studio Build Tools / Windows SDK
+  使用（`llvm-mingw` 不包含 `clang-repl.exe`）。
 
 ### 2. 安装 c-shell
 
