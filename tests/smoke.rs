@@ -563,9 +563,32 @@ fn web_mode_serves_a_local_pty_repl_behind_a_random_path() {
     assert!(
         page.starts_with("HTTP/1.1 200 OK\r\n")
             && page.contains("content-security-policy:")
+            && page.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"favicon.svg\">")
             && page.contains("<script defer src=\"xterm.js\"></script>")
             && page.contains("<main id=\"terminal\""),
         "random-path page was incomplete:\n{page}"
+    );
+
+    let mut favicon_http = TcpStream::connect(authority).expect("connect browser favicon");
+    favicon_http
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set favicon HTTP timeout");
+    write!(
+        favicon_http,
+        "GET /{token_path}favicon.svg HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("request browser favicon");
+    let mut favicon = String::new();
+    favicon_http
+        .read_to_string(&mut favicon)
+        .expect("read browser favicon");
+    assert!(
+        favicon.starts_with("HTTP/1.1 200 OK\r\n")
+            && favicon.contains("content-type: image/svg+xml; charset=utf-8\r\n")
+            && favicon.contains("x-content-type-options: nosniff\r\n")
+            && favicon.contains("<svg ")
+            && favicon.contains("</svg>"),
+        "favicon response was incomplete:\n{favicon}"
     );
 
     let websocket_url = format!("{}ws", url.replacen("http://", "ws://", 1));

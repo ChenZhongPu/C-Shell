@@ -25,6 +25,7 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const FAVICON_SVG: &[u8] = include_bytes!("../web/favicon.svg");
 const APP_CSS: &[u8] = include_bytes!("../web/app.css");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
 const XTERM_CSS: &[u8] = include_bytes!("../web/vendor/xterm.css");
@@ -205,6 +206,7 @@ async fn serve_async(config: Config) -> Result<()> {
     // the printed trailing-slash URL return 404.
     let app = Router::new()
         .route(&format!("{root}/"), get(index))
+        .route(&format!("{root}/favicon.svg"), get(favicon_svg))
         .route(&format!("{root}/app.css"), get(app_css))
         .route(&format!("{root}/app.js"), get(app_js))
         .route(&format!("{root}/xterm.css"), get(xterm_css))
@@ -240,6 +242,15 @@ async fn index(State(state): State<AppState>) -> Response<Body> {
         &state,
         "text/html; charset=utf-8",
         Body::from(state.index_html.to_string()),
+        false,
+    )
+}
+
+async fn favicon_svg(State(state): State<AppState>) -> Response<Body> {
+    asset_response(
+        &state,
+        "image/svg+xml; charset=utf-8",
+        Body::from(FAVICON_SVG),
         false,
     )
 }
