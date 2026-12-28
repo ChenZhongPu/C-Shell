@@ -133,7 +133,14 @@ static inline void cs_p_c (char v, size_t n) {
 static inline void cs_p_i (long long v, size_t n)          { (void)n; CS_VAL(); printf("%lld\n", v); }
 static inline void cs_p_u (unsigned long long v, size_t n) { (void)n; CS_VAL(); printf("%llu\n", v); }
 static inline void cs_p_d (double v, size_t n)             { (void)n; CS_VAL(); printf("%.17g\n", v); }
-static inline void cs_p_ld(long double v, size_t n)        { (void)n; CS_VAL(); printf("%.21Lg\n", v); }
+static inline void cs_p_ld(long double v, size_t n) {
+    (void)n; CS_VAL();
+#if defined(CS_RESIDENT_PRELUDE) && defined(_WIN32) && defined(_UCRT) && defined(__MINGW32__)
+    printf("%.17g\n", (double)v);
+#else
+    printf("%.21Lg\n", v);
+#endif
+}
 static inline void cs_p_s_bounded(const void *object, size_t size)
 {
     const char *v = (const char *)object;
@@ -375,7 +382,13 @@ static inline void cs_m_ll(const volatile long long *v)          { printf("%lld"
 static inline void cs_m_ull(const volatile unsigned long long *v){ printf("%llu", (unsigned long long)*v); }
 static inline void cs_m_f (const volatile float *v)              { printf("%.17g", (double)*v); }
 static inline void cs_m_d (const volatile double *v)             { printf("%.17g", *v); }
-static inline void cs_m_ld(const volatile long double *v)        { printf("%.21Lg", *v); }
+static inline void cs_m_ld(const volatile long double *v) {
+#if defined(CS_RESIDENT_PRELUDE) && defined(_WIN32) && defined(_UCRT) && defined(__MINGW32__)
+    printf("%.17g", (double)*v);
+#else
+    printf("%.21Lg", *v);
+#endif
+}
 static inline void cs_m_unknown(const volatile void *v)          { (void)v; fputs("<unprintable>", stdout); }
 
 #define CS_MEMBER_REF_TYPES(T, F)                                        \
@@ -1010,11 +1023,216 @@ pub(crate) fn prelude(bits: bool, timed: bool) -> String {
     prelude_with_resident(bits, timed, false)
 }
 
+/// On Windows UCRT builds (such as MSYS2 CLANG64/UCRT64), LLVM ORC JIT's
+/// `DynamicLibrarySearchGenerator::GetForCurrentProcess` enumerates loaded
+/// system DLLs in module order and finds `msvcrt.dll` before `ucrtbase.dll`.
+/// Meanwhile `stdin`/`stdout`/`stderr` come from `ucrtbase!__acrt_iob_func`,
+/// so calling `msvcrt`'s `fflush`/`fputs`/`fprintf`/`printf` with a UCRT
+/// `FILE *` silently drops output or corrupts `stdout` (causing `0xC0000005`
+/// in `LineEditor::readLine`). Route stdio through the exact DLL that owns
+/// `__acrt_iob_func` without pulling in `<windows.h>`.
+pub(crate) const WINDOWS_UCRT_STDIO_SHIM: &str = r#"
+#if defined(_WIN32) && defined(_UCRT)
+#include <stdarg.h>
+extern int __stdcall cs_win_get_module_ex(unsigned, const void *, void **) __asm__("GetModuleHandleExA");
+extern void *__stdcall cs_win_get_proc(void *, const char *) __asm__("GetProcAddress");
+void *cs_ucrt_mod_handle = 0;
+int cs_ucrt_mod_checked = 0;
+
+void *cs_ucrt_sym(const char *name)
+{
+    if (!cs_ucrt_mod_checked) {
+        cs_ucrt_mod_checked = 1;
+        /* 0x6 = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT */
+        if (!cs_win_get_module_ex(0x6u, (const void *)&__acrt_iob_func, &cs_ucrt_mod_handle))
+            cs_ucrt_mod_handle = 0;
+    }
+    return cs_ucrt_mod_handle ? cs_win_get_proc(cs_ucrt_mod_handle, name) : 0;
+}
+
+int cs_ucrt_fflush(FILE *stream)
+{
+    int (__cdecl *fn)(FILE *) = (int (__cdecl *)(FILE *))cs_ucrt_sym("fflush");
+    return fn ? fn(stream) : (fflush)(stream);
+}
+
+int cs_ucrt_fputs(const char *s, FILE *stream)
+{
+    int (__cdecl *fn)(const char *, FILE *) = (int (__cdecl *)(const char *, FILE *))cs_ucrt_sym("fputs");
+    return fn ? fn(s, stream) : (fputs)(s, stream);
+}
+
+int cs_ucrt_fputc(int c, FILE *stream)
+{
+    int (__cdecl *fn)(int, FILE *) = (int (__cdecl *)(int, FILE *))cs_ucrt_sym("fputc");
+    return fn ? fn(c, stream) : (fputc)(c, stream);
+}
+
+int cs_ucrt_puts(const char *s)
+{
+    int (__cdecl *fn)(const char *) = (int (__cdecl *)(const char *))cs_ucrt_sym("puts");
+    return fn ? fn(s) : (puts)(s);
+}
+
+int cs_ucrt_putchar(int c)
+{
+    int (__cdecl *fn)(int) = (int (__cdecl *)(int))cs_ucrt_sym("putchar");
+    return fn ? fn(c) : (putchar)(c);
+}
+
+size_t cs_ucrt_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
+{
+    size_t (__cdecl *fn)(const void *, size_t, size_t, FILE *) =
+        (size_t (__cdecl *)(const void *, size_t, size_t, FILE *))cs_ucrt_sym("fwrite");
+    return fn ? fn(ptr, size, nmemb, stream) : (fwrite)(ptr, size, nmemb, stream);
+}
+
+int cs_ucrt_setvbuf(FILE *stream, char *buf, int mode, size_t size)
+{
+    int (__cdecl *fn)(FILE *, char *, int, size_t) =
+        (int (__cdecl *)(FILE *, char *, int, size_t))cs_ucrt_sym("setvbuf");
+    return fn ? fn(stream, buf, mode, size) : (setvbuf)(stream, buf, mode, size);
+}
+
+void cs_ucrt_clearerr(FILE *stream)
+{
+    void (__cdecl *fn)(FILE *) = (void (__cdecl *)(FILE *))cs_ucrt_sym("clearerr");
+    if (fn) fn(stream); else (clearerr)(stream);
+}
+
+int cs_ucrt_feof(FILE *stream)
+{
+    int (__cdecl *fn)(FILE *) = (int (__cdecl *)(FILE *))cs_ucrt_sym("feof");
+    return fn ? fn(stream) : (feof)(stream);
+}
+
+int cs_ucrt_ferror(FILE *stream)
+{
+    int (__cdecl *fn)(FILE *) = (int (__cdecl *)(FILE *))cs_ucrt_sym("ferror");
+    return fn ? fn(stream) : (ferror)(stream);
+}
+
+int cs_ucrt_vfprintf(FILE *stream, const char *fmt, va_list ap)
+{
+    int (__cdecl *fn)(unsigned long long, FILE *, const char *, void *, va_list) =
+        (int (__cdecl *)(unsigned long long, FILE *, const char *, void *, va_list))
+        cs_ucrt_sym("__stdio_common_vfprintf");
+    return fn ? fn(0ULL, stream, fmt, (void *)0, ap)
+              : __stdio_common_vfprintf(0ULL, stream, fmt, (void *)0, ap);
+}
+
+int cs_ucrt_fprintf(FILE *stream, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+    va_start(ap, fmt);
+    r = cs_ucrt_vfprintf(stream, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int cs_ucrt_vprintf(const char *fmt, va_list ap)
+{
+    return cs_ucrt_vfprintf(stdout, fmt, ap);
+}
+
+int cs_ucrt_printf(const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+    va_start(ap, fmt);
+    r = cs_ucrt_vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int cs_ucrt_vsnprintf(char *buf, size_t n, const char *fmt, va_list ap)
+{
+    int (__cdecl *fn)(unsigned long long, char *, size_t, const char *, void *, va_list) =
+        (int (__cdecl *)(unsigned long long, char *, size_t, const char *, void *, va_list))
+        cs_ucrt_sym("__stdio_common_vsprintf");
+    /* 0x2 = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR */
+    return fn ? fn(0x2ULL, buf, n, fmt, (void *)0, ap)
+              : __stdio_common_vsprintf(0x2ULL, buf, n, fmt, (void *)0, ap);
+}
+
+int cs_ucrt_snprintf(char *buf, size_t n, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+    va_start(ap, fmt);
+    r = cs_ucrt_vsnprintf(buf, n, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int cs_ucrt_vsprintf(char *buf, const char *fmt, va_list ap)
+{
+    int (__cdecl *fn)(unsigned long long, char *, size_t, const char *, void *, va_list) =
+        (int (__cdecl *)(unsigned long long, char *, size_t, const char *, void *, va_list))
+        cs_ucrt_sym("__stdio_common_vsprintf");
+    /* 0x1 = _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION */
+    return fn ? fn(0x1ULL, buf, (size_t)-1, fmt, (void *)0, ap)
+              : __stdio_common_vsprintf(0x1ULL, buf, (size_t)-1, fmt, (void *)0, ap);
+}
+
+int cs_ucrt_sprintf(char *buf, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+    va_start(ap, fmt);
+    r = cs_ucrt_vsprintf(buf, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+#undef fflush
+#undef fputs
+#undef fputc
+#undef putc
+#undef puts
+#undef putchar
+#undef fwrite
+#undef setvbuf
+#undef clearerr
+#undef feof
+#undef ferror
+#undef vfprintf
+#undef fprintf
+#undef vprintf
+#undef printf
+#undef vsnprintf
+#undef snprintf
+#undef vsprintf
+#undef sprintf
+#define fflush cs_ucrt_fflush
+#define fputs cs_ucrt_fputs
+#define fputc cs_ucrt_fputc
+#define putc cs_ucrt_fputc
+#define puts cs_ucrt_puts
+#define putchar cs_ucrt_putchar
+#define fwrite cs_ucrt_fwrite
+#define setvbuf cs_ucrt_setvbuf
+#define clearerr cs_ucrt_clearerr
+#define feof cs_ucrt_feof
+#define ferror cs_ucrt_ferror
+#define vfprintf cs_ucrt_vfprintf
+#define fprintf cs_ucrt_fprintf
+#define vprintf cs_ucrt_vprintf
+#define printf cs_ucrt_printf
+#define vsnprintf cs_ucrt_vsnprintf
+#define snprintf cs_ucrt_snprintf
+#define vsprintf cs_ucrt_vsprintf
+#define sprintf cs_ucrt_sprintf
+#endif
+"#;
+
 fn prelude_with_resident(bits: bool, timed: bool, resident: bool) -> String {
     let mut src = String::from(HEADERS);
     if resident {
         src.push_str("#include <signal.h>\n");
         src.push_str("#define CS_RESIDENT_PRELUDE 1\n");
+        src.push_str(WINDOWS_UCRT_STDIO_SHIM);
     }
     // Ahead of the runtime, which expands them.
     src.push_str(&format!("#define CS_M_NEW \"{}\"\n", escape(M_NEW)));
@@ -2296,6 +2514,8 @@ mod tests {
             "int cs_time_once_running = 0;",
             "unsigned cs_aggregate_depth = 0;",
             "void *cs_slot[64] = {0};",
+            "void *cs_ucrt_mod_handle = 0;",
+            "int cs_ucrt_mod_checked = 0;",
         ] {
             assert!(prelude.contains(expected), "missing {expected}");
         }

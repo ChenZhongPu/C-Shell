@@ -2897,9 +2897,9 @@ fn resident_state_lives_in_one_process_instead_of_being_replayed() {
     }
     let (header, first, query) = if cfg!(windows) {
         (
-            "#include <windows.h>",
-            "long first = GetCurrentProcessId();",
-            "first == GetCurrentProcessId()",
+            "#include <process.h>",
+            "long first = _getpid();",
+            "first == _getpid()",
         )
     } else {
         (
@@ -3606,9 +3606,9 @@ fn resident_probes_read_the_live_state_instead_of_replaying() {
     // executed `long a = getpid();`; a replayed program would be a new process.
     let (header, first, query) = if cfg!(windows) {
         (
-            "#include <windows.h>",
-            "long a = GetCurrentProcessId();",
-            "%bits (int)(a == GetCurrentProcessId())",
+            "#include <process.h>",
+            "long a = _getpid();",
+            "%bits (int)(a == _getpid())",
         )
     } else {
         (

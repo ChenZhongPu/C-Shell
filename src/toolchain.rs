@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+use crate::codegen;
 use crate::i18n;
 use crate::proc;
 
@@ -119,8 +120,11 @@ fn parse_clang_repl_std_probe(out: &str) -> Option<String> {
 }
 
 /// Same probe compiled inside an incremental `clang-repl` `#include` unit.
-const CLANG_REPL_VERSION_PROBE: &str = r#"#include <stdio.h>
-__attribute__((constructor)) static void cs_probe_std(void) {
+fn clang_repl_version_probe() -> String {
+    format!(
+        r#"#include <stdio.h>
+{}
+__attribute__((constructor)) static void cs_probe_std(void) {{
     long v = 0;
 #ifdef __STDC_VERSION__
     v = (long)__STDC_VERSION__;
@@ -131,21 +135,30 @@ __attribute__((constructor)) static void cs_probe_std(void) {
 #endif
     printf("CS_STD %ld %d\n", v, gnu);
     fflush(stdout);
+}}
+"#,
+        codegen::WINDOWS_UCRT_STDIO_SHIM
+    )
 }
-"#;
 
 /// Exercise the C features used by the value-printer runtime inside
 /// `clang-repl` (`--Xcc=-xc`) rather than `_Generic` alone.
-const CLANG_REPL_VALUE_PRINTER_PROBE: &str = r#"#include <stdio.h>
-static inline int cs_probe(_Bool v) { return v ? 1 : 0; }
-__attribute__((constructor)) static void cs_probe_printer(void) {
+fn clang_repl_value_printer_probe() -> String {
+    format!(
+        r#"#include <stdio.h>
+{}
+static inline int cs_probe(_Bool v) {{ return v ? 1 : 0; }}
+__attribute__((constructor)) static void cs_probe_printer(void) {{
     int (*p)(_Bool) = _Generic(1, int: cs_probe, default: cs_probe);
-    if (p(1) == 1) {
+    if (p(1) == 1) {{
         puts("CS_PROBE_OK");
         fflush(stdout);
-    }
+    }}
+}}
+"#,
+        codegen::WINDOWS_UCRT_STDIO_SHIM
+    )
 }
-"#;
 
 /// Format a `#include "..."` directive with forward slashes so Clang on
 /// Windows does not interpret path separators as escape sequences.
@@ -668,32 +681,32 @@ impl Toolchain {
             let banner =
                 clang_repl_banner_of(&path).map_err(|e| format!("{} ({e:#})", path.display()))?;
             let base_args = vec!["--Xcc=-xc".to_string()];
-            let default_std =
-                match clang_repl_probe_run(&path, &base_args, CLANG_REPL_VERSION_PROBE) {
-                    Ok(probe) => match parse_clang_repl_std_probe(&probe.stdout) {
-                        Some(std) => std,
-                        None if banner.looks_like_repl => {
-                            let reason = summarize_clang_repl_stderr(&probe.stderr)
-                                .unwrap_or_else(|| "probe did not report C standard".to_string());
-                            return Err(format!("{} ({reason})", path.display()));
-                        }
-                        None => {
-                            return Err(i18n::text_with(
-                                "compiler-resident-requires-clang-repl",
-                                &[("path", path.display().to_string())],
-                            ));
-                        }
-                    },
-                    Err(reason) if banner.looks_like_repl => {
+            let version_probe = clang_repl_version_probe();
+            let default_std = match clang_repl_probe_run(&path, &base_args, &version_probe) {
+                Ok(probe) => match parse_clang_repl_std_probe(&probe.stdout) {
+                    Some(std) => std,
+                    None if banner.looks_like_repl => {
+                        let reason = summarize_clang_repl_stderr(&probe.stderr)
+                            .unwrap_or_else(|| "probe did not report C standard".to_string());
                         return Err(format!("{} ({reason})", path.display()));
                     }
-                    Err(_) => {
+                    None => {
                         return Err(i18n::text_with(
                             "compiler-resident-requires-clang-repl",
                             &[("path", path.display().to_string())],
                         ));
                     }
-                };
+                },
+                Err(reason) if banner.looks_like_repl => {
+                    return Err(format!("{} ({reason})", path.display()));
+                }
+                Err(_) => {
+                    return Err(i18n::text_with(
+                        "compiler-resident-requires-clang-repl",
+                        &[("path", path.display().to_string())],
+                    ));
+                }
+            };
             return Ok(Toolchain {
                 path,
                 family: Family::ClangRepl,
@@ -818,7 +831,8 @@ impl Toolchain {
     fn supports_std(&self, std: &str) -> bool {
         if self.family == Family::ClangRepl {
             let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={std}")];
-            return clang_repl_probe_run(&self.path, &args, CLANG_REPL_VERSION_PROBE)
+            let version_probe = clang_repl_version_probe();
+            return clang_repl_probe_run(&self.path, &args, &version_probe)
                 .ok()
                 .and_then(|probe| parse_clang_repl_std_probe(&probe.stdout))
                 .is_some();
@@ -834,11 +848,8 @@ impl Toolchain {
     /// detection time instead of on the user's first evaluation.
     fn check_value_printer(&self) -> std::result::Result<(), Option<String>> {
         if self.family == Family::ClangRepl {
-            return match clang_repl_probe_run(
-                &self.path,
-                &self.clang_repl_args(),
-                CLANG_REPL_VALUE_PRINTER_PROBE,
-            ) {
+            let printer_probe = clang_repl_value_printer_probe();
+            return match clang_repl_probe_run(&self.path, &self.clang_repl_args(), &printer_probe) {
                 Ok(probe) if probe.stdout.contains("CS_PROBE_OK") => Ok(()),
                 Ok(probe) => Err(summarize_clang_repl_stderr(&probe.stderr)),
                 Err(reason) => Err(Some(reason)),
