@@ -3514,3 +3514,57 @@ exec "$C_SHELL_REAL_CC" "$@"
     assert!(!stdout.contains("ftlc"), "{stdout}");
     assert!(stdout.trim_end().ends_with("4"), "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_c-shell"));
+    command.env("CC", test_compiler());
+    let mut terminal = WebTerminal::start(&mut command);
+    terminal.prompt(0, 1);
+
+    // 1. Burst multiline function with auto-paired `{}` and collapsing `}`.
+    let start = terminal.transcript.len();
+    terminal.send(b"int add(int a, int b) {\rreturn a + b;\r}\r");
+    terminal.until(start, "(added at file scope)");
+    terminal.prompt(start, 2);
+    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    assert!(
+        rendered.contains("In [1]: int add(int a, int b) {\n          return a + b;\n        }"),
+        "closing brace did not align under `int`:\n{rendered}"
+    );
+    let start = terminal.evaluate("add(20, 22)", "Out[2]: 42");
+    terminal.prompt(start, 3);
+
+    // 2. Switch/case/default indentation and dedent in a single burst.
+    let start = terminal.transcript.len();
+    terminal.send(
+        b"int sw(int x) {\rswitch (x) {\rcase 1:\rreturn 10;\rcase 2:\rreturn 20;\rdefault:\rreturn 0;\r}\r}\r",
+    );
+    terminal.until(start, "(added at file scope)");
+    terminal.prompt(start, 4);
+    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    assert!(
+        rendered.contains(
+            "In [3]: int sw(int x) {\n          switch (x) {\n            case 1:\n              return 10;\n            case 2:\n              return 20;\n            default:\n              return 0;\n          }\n        }"
+        ),
+        "switch/case alignment mismatch:\n{rendered}"
+    );
+    let start = terminal.evaluate("sw(2)", "Out[4]: 20");
+    terminal.prompt(start, 5);
+
+    // 3. Allman-style `{` and `else` alignment.
+    let start = terminal.transcript.len();
+    terminal.send(b"int sign(int x)\r{\rif (x > 0)\rreturn 1;\r  else\rreturn -1;\r}\r");
+    terminal.until(start, "(added at file scope)");
+    terminal.prompt(start, 6);
+    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    assert!(
+        rendered.contains(
+            "In [5]: int sign(int x)\n        {\n          if (x > 0)\n            return 1;\n          else\n            return -1;\n        }"
+        ),
+        "Allman brace or else alignment mismatch:\n{rendered}"
+    );
+    let start = terminal.evaluate("sign(-5)", "Out[6]: -1");
+    terminal.prompt(start, 7);
+}

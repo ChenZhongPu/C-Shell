@@ -359,6 +359,22 @@ differently. `%reset` clears the complete session.
 
 ## Editing, Completion, and Language Standard
 
+In interactive terminals, the editor provides C-aware indentation and brace
+handling:
+
+- **Auto-paired `{}` and block expansion:** typing `{` in code position (outside
+  comments and string/character literals) inserts a matching `}` and places the
+  cursor between them; pressing `Enter` between `{` and `}` opens an indented
+  block with `}` aligned under the opening line, `Backspace` between `{}`
+  removes both braces together, and typing `}` overtypes the auto-inserted
+  closing brace (or collapses a trailing blank indented line above it).
+- **Automatic alignment:** typing `}` on a blank indented line aligns directly
+  under its matching `{` (across plain, `Shift`, and `AltGr` terminal key
+  encodings); `case ...:` and `default:` labels automatically dedent to the
+  enclosing `switch` level when `:` is typed; `else` aligns to its matching
+  `if`; and an Allman-style `{` on the line after an unbraced header aligns
+  under that header.
+
 Tab completes `%` commands, C keywords, stdlib staples and retained session
 identifiers of at least two characters. When a prefix is ambiguous, Tab opens a
 dropdown menu under the cursor listing every candidate, IPython-style; Tab and

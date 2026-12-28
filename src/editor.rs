@@ -173,12 +173,177 @@ impl CHighlighter {
 /// The editor information exposed to [`CEditMode`] by the highlighter.
 ///
 /// Reedline's `EditMode` receives only key events, not the current buffer or
-/// cursor. The highlighter receives both immediately before each input event,
-/// so it keeps this small shared snapshot for the custom indentation handler.
+/// cursor. The highlighter refreshes this snapshot on every repaint, and
+/// [`CEditMode`] projects each emitted edit forward so rapid typing or batched
+/// PTY reads see up-to-date buffer and cursor state before the next repaint.
 #[derive(Default)]
 pub struct EditState {
     buffer: String,
     cursor: usize,
+    /// Byte offsets of `}` characters inserted by `{` auto-pairing that have
+    /// not yet been consumed or deleted.
+    auto_closers: Vec<usize>,
+}
+
+impl EditState {
+    fn clamp_cursor(buffer: &str, pos: usize) -> usize {
+        let mut clamped = pos.min(buffer.len());
+        while clamped > 0 && !buffer.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        clamped
+    }
+
+    fn sync_from_highlighter(&mut self, line: &str, cursor: usize) {
+        if self.buffer != line {
+            self.buffer.clear();
+            self.buffer.push_str(line);
+            // An external buffer replacement (history recall, `%edit`, prompt
+            // reset, completion accept, etc.) invalidates tracked auto-closers.
+            self.auto_closers.clear();
+        } else {
+            self.auto_closers
+                .retain(|&pos| line.as_bytes().get(pos) == Some(&b'}'));
+        }
+        self.cursor = Self::clamp_cursor(&self.buffer, cursor);
+    }
+
+    fn record_auto_closer(&mut self, pos: usize) {
+        if self.buffer.as_bytes().get(pos) == Some(&b'}') && !self.auto_closers.contains(&pos) {
+            self.auto_closers.push(pos);
+            self.auto_closers.sort_unstable();
+        }
+    }
+
+    fn is_auto_closer(&self, pos: usize) -> bool {
+        self.auto_closers.contains(&pos) && self.buffer.as_bytes().get(pos) == Some(&b'}')
+    }
+
+    fn consume_auto_closer(&mut self, pos: usize) {
+        self.auto_closers.retain(|&p| p != pos);
+    }
+
+    fn has_auto_closer_at_or_after(&self, pos: usize) -> bool {
+        self.auto_closers
+            .iter()
+            .any(|&p| p >= pos && self.buffer.as_bytes().get(p) == Some(&b'}'))
+    }
+
+    fn insert_at_cursor(&mut self, text: &str) {
+        let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+        self.buffer.insert_str(pos, text);
+        let delta = text.len();
+        for closer in &mut self.auto_closers {
+            if *closer >= pos {
+                *closer += delta;
+            }
+        }
+        self.cursor = pos + delta;
+    }
+
+    fn delete_range(&mut self, start: usize, end: usize) {
+        if start >= end || end > self.buffer.len() {
+            return;
+        }
+        self.buffer.drain(start..end);
+        let len = end - start;
+        self.auto_closers.retain(|&p| p < start || p >= end);
+        for closer in &mut self.auto_closers {
+            if *closer >= end {
+                *closer -= len;
+            }
+        }
+        if self.cursor > end {
+            self.cursor -= len;
+        } else if self.cursor > start {
+            self.cursor = start;
+        }
+    }
+
+    fn prev_char_boundary(&self, pos: usize) -> usize {
+        let pos = Self::clamp_cursor(&self.buffer, pos);
+        self.buffer[..pos]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    fn next_char_boundary(&self, pos: usize) -> usize {
+        let pos = Self::clamp_cursor(&self.buffer, pos);
+        self.buffer[pos..]
+            .chars()
+            .next()
+            .map_or(pos, |ch| pos + ch.len_utf8())
+    }
+
+    fn apply_edits(&mut self, edits: &[EditCommand]) {
+        for cmd in edits {
+            match cmd {
+                EditCommand::InsertChar(ch) => {
+                    let mut buf = [0u8; 4];
+                    self.insert_at_cursor(ch.encode_utf8(&mut buf));
+                }
+                EditCommand::InsertString(text) => self.insert_at_cursor(text),
+                EditCommand::InsertNewline => self.insert_at_cursor("\n"),
+                EditCommand::Backspace => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    if pos > 0 {
+                        let prev = self.prev_char_boundary(pos);
+                        self.delete_range(prev, pos);
+                    }
+                }
+                EditCommand::Delete => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    if pos < self.buffer.len() {
+                        let next = self.next_char_boundary(pos);
+                        self.delete_range(pos, next);
+                    }
+                }
+                EditCommand::MoveLeft { .. } => {
+                    self.cursor = self.prev_char_boundary(self.cursor);
+                }
+                EditCommand::MoveRight { .. } => {
+                    self.cursor = self.next_char_boundary(self.cursor);
+                }
+                EditCommand::MoveToPosition { position, .. } => {
+                    self.cursor = Self::clamp_cursor(&self.buffer, *position);
+                }
+                EditCommand::MoveToStart { .. } => self.cursor = 0,
+                EditCommand::MoveToEnd { .. } => self.cursor = self.buffer.len(),
+                EditCommand::MoveToLineStart { .. } => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    self.cursor = self.buffer[..pos].rfind('\n').map_or(0, |i| i + 1);
+                }
+                EditCommand::MoveToLineEnd { .. } => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    self.cursor = self.buffer[pos..]
+                        .find('\n')
+                        .map_or(self.buffer.len(), |i| pos + i);
+                }
+                EditCommand::Clear => {
+                    self.buffer.clear();
+                    self.cursor = 0;
+                    self.auto_closers.clear();
+                }
+                EditCommand::CutFromStart => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    self.delete_range(0, pos);
+                }
+                EditCommand::CutToEnd => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    self.delete_range(pos, self.buffer.len());
+                }
+                EditCommand::ClearToLineEnd => {
+                    let pos = Self::clamp_cursor(&self.buffer, self.cursor);
+                    let end = self.buffer[pos..]
+                        .find('\n')
+                        .map_or(self.buffer.len(), |i| pos + i);
+                    self.delete_range(pos, end);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Tab completion against magics, C vocabulary and session identifiers. The
@@ -250,11 +415,9 @@ fn completion_candidates(line: &str, pos: usize, idents: &[String]) -> (usize, V
 impl Highlighter for CHighlighter {
     fn highlight(&self, line: &str, cursor: usize) -> StyledText {
         // Snapshot the buffer for CEditMode; highlight is called after every
-        // keystroke, so the edit mode always sees up-to-date content.
+        // repaint, reconciling any edits not modeled by CEditMode.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.buffer.clear();
-        state.buffer.push_str(line);
-        state.cursor = cursor;
+        state.sync_from_highlighter(line, cursor);
         drop(state);
 
         let mut styled = StyledText::new();
@@ -669,16 +832,385 @@ fn code_only_line(line: &str, code: &[bool]) -> String {
     String::from_utf8(bytes).expect("masking bytes with ASCII spaces preserves UTF-8")
 }
 
-/// Calculates the auto-indent level (in 2-space units) for a continuation line.
-/// Combines `{}` brace nesting with unbraced control structures (like `if`,
-/// `else`, `for`, `while`, `do`, or function headers) that introduce an extra level of indentation.
-pub fn compute_indent_level(input: &str) -> usize {
-    let scan = lex::scan(input);
+/// Returns true for key modifiers that produce ordinary typed punctuation/text
+/// in terminals (matching Reedline's Emacs handler: plain, Shift on Windows and
+/// CSI-u/Kitty terminals, and AltGr combinations on international layouts).
+fn is_plain_text_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers == KeyModifiers::NONE
+        || modifiers == KeyModifiers::SHIFT
+        || modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT)
+        || modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
+}
+
+/// True when the position immediately after `prefix` is ordinary C code rather
+/// than inside an active comment, string literal, or character literal.
+fn is_code_position(prefix: &str) -> bool {
+    let mut probe = String::with_capacity(prefix.len() + 1);
+    probe.push_str(prefix);
+    probe.push('_');
+    lex::scan(&probe).code.last().copied().unwrap_or(true)
+}
+
+/// Returns the leading horizontal whitespace (`' '` / `'\t'`) of the physical
+/// line containing `byte_offset`.
+fn line_leading_whitespace(text: &str, byte_offset: usize) -> &str {
+    let pos = EditState::clamp_cursor(text, byte_offset);
+    let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let rest = &text[line_start..];
+    let ws_len = rest
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &rest[..ws_len]
+}
+
+/// Finds the byte offset of the innermost unclosed `{` in `prefix` (in code
+/// position, ignoring comments and string/char literals).
+fn matching_open_brace_offset(prefix: &str) -> Option<usize> {
+    let scan = lex::scan(prefix);
+    let mut stack = Vec::new();
+    for (i, &b) in prefix.as_bytes().iter().enumerate() {
+        if !scan.code[i] {
+            continue;
+        }
+        match b {
+            b'{' => stack.push(i),
+            b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.pop()
+}
+
+/// True when the `{` at `open_brace_offset` is the body opener of a `switch (...)`
+/// statement.
+fn is_switch_brace(source: &str, open_brace_offset: usize) -> bool {
+    let scan = lex::scan(source);
+    is_switch_brace_with_code(source, &scan.code, open_brace_offset)
+}
+
+fn is_switch_brace_with_code(source: &str, code: &[bool], open_brace_offset: usize) -> bool {
+    let bytes = source.as_bytes();
+    let Some(close_paren) = (0..open_brace_offset)
+        .rev()
+        .find(|&i| code[i] && !bytes[i].is_ascii_whitespace())
+    else {
+        return false;
+    };
+    if bytes[close_paren] != b')' {
+        return false;
+    }
+
+    let mut depth = 0i32;
+    let mut open_paren = None;
+    for i in (0..=close_paren).rev() {
+        if !code[i] {
+            continue;
+        }
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_paren = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open_paren) = open_paren else {
+        return false;
+    };
+    let Some(word_end) = (0..open_paren)
+        .rev()
+        .find(|&i| code[i] && !bytes[i].is_ascii_whitespace())
+    else {
+        return false;
+    };
+    if !(bytes[word_end] == b'_' || bytes[word_end].is_ascii_alphanumeric()) {
+        return false;
+    }
+    let mut word_start = word_end;
+    while word_start > 0
+        && code[word_start - 1]
+        && (bytes[word_start - 1] == b'_' || bytes[word_start - 1].is_ascii_alphanumeric())
+    {
+        word_start -= 1;
+    }
+    &source[word_start..=word_end] == "switch"
+}
+
+/// True when `code_line` (comments/literals already space-masked) starts with a
+/// completed `case ...:` or `default:` switch label.
+fn is_switch_label_line(code_line: &str) -> bool {
+    let t = code_line.trim();
+    if let Some(rest) = t.strip_prefix("default") {
+        let rest = rest.trim_start();
+        return rest.starts_with(':');
+    }
+    if let Some(rest) = t.strip_prefix("case") {
+        let first = rest.as_bytes().first().copied();
+        if first.is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        return !rest.is_empty() && rest.contains(':');
+    }
+    false
+}
+
+/// Parses a line prefix typed immediately before `:` as a `case <expr>` or
+/// `default` label, returning `(leading_ws, label_text)` when valid.
+fn switch_case_label_prefix(current_prefix: &str) -> Option<(&str, &str)> {
+    let ws_len = current_prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let leading_ws = &current_prefix[..ws_len];
+    let after_ws = &current_prefix[ws_len..];
+    let trimmed = after_ws.trim_end();
+    if trimmed == "default" {
+        return Some((leading_ws, after_ws));
+    }
+    let rest = trimmed.strip_prefix("case")?;
+    let first = rest.as_bytes().first().copied()?;
+    if first == b'_' || first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if rest.trim().is_empty() {
+        return None;
+    }
+    // Reject lines that already ended an earlier statement/label or have an
+    // unmatched `?` from a ternary expression inside `case cond ? a : b:`.
+    let scan = lex::scan(after_ws);
+    let mut question_depth = 0usize;
+    for (i, &b) in after_ws.as_bytes().iter().enumerate() {
+        if !scan.code[i] {
+            continue;
+        }
+        match b {
+            b';' => return None,
+            b'?' => question_depth += 1,
+            b':' => {
+                if question_depth == 0 {
+                    return None;
+                }
+                question_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    (question_depth == 0).then_some((leading_ws, after_ws))
+}
+
+/// If the last non-blank line in `prefix` is an unbraced control or function
+/// header awaiting its body, returns that line's leading whitespace so an
+/// Allman-style `{` on the next line can align with it.
+fn dangling_header_indent(prefix: &str) -> Option<&str> {
+    let scan = lex::scan(prefix);
+    let mut offset = 0usize;
+    let mut last_nonblank = None;
+    for segment in prefix.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let line_code = &scan.code[offset..offset + line.len()];
+        let code_line = code_only_line(line, line_code);
+        if !code_line.trim().is_empty() {
+            last_nonblank = Some((offset, code_line));
+        }
+        offset += segment.len();
+    }
+    let (line_offset, code_line) = last_nonblank?;
+    is_dangling_header(&code_line).then(|| line_leading_whitespace(prefix, line_offset))
+}
+
+/// If `current_prefix` is `<leading_ws>else`, returns `leading_ws`.
+fn is_bare_else_prefix(current_prefix: &str) -> Option<&str> {
+    let ws_len = current_prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    (&current_prefix[ws_len..] == "else").then_some(&current_prefix[..ws_len])
+}
+
+/// Finds the leading whitespace of the matching `if` (or `else if`) at the
+/// current brace depth that an `else` after `prefix` attaches to.
+fn matching_if_indent(prefix: &str) -> Option<&str> {
+    let scan = lex::scan(prefix);
+    let bytes = prefix.as_bytes();
+    let block_start = matching_open_brace_offset(prefix).map_or(0, |p| p + 1);
+
     let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut pending_ifs = Vec::<usize>::new();
+    let mut expect_body = 0usize;
+    let mut after_else_offset: Option<usize> = None;
+
+    let mut i = block_start;
+    while i < bytes.len() {
+        if !scan.code[i] || bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    after_else_offset = None;
+                }
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    after_else_offset = None;
+                    if expect_body > 0 {
+                        expect_body = 0;
+                    } else {
+                        pending_ifs.clear();
+                    }
+                }
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = (paren_depth - 1).max(0);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = (bracket_depth - 1).max(0);
+                i += 1;
+            }
+            b';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                after_else_offset = None;
+                expect_body = 0;
+                i += 1;
+            }
+            b if brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && (b == b'_' || b.is_ascii_alphabetic()) =>
+            {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && scan.code[i]
+                    && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric())
+                {
+                    i += 1;
+                }
+                match &prefix[start..i] {
+                    "if" => {
+                        if let Some(else_off) = after_else_offset.take() {
+                            pending_ifs.push(else_off);
+                        } else {
+                            if expect_body == 0 {
+                                pending_ifs.clear();
+                            }
+                            pending_ifs.push(start);
+                            expect_body += 1;
+                        }
+                    }
+                    "else" => {
+                        pending_ifs.pop();
+                        after_else_offset = Some(start);
+                        expect_body = expect_body.max(1);
+                    }
+                    _ => {
+                        after_else_offset = None;
+                        if expect_body == 0 {
+                            pending_ifs.clear();
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    pending_ifs
+        .pop()
+        .map(|offset| line_leading_whitespace(prefix, offset))
+}
+
+/// Emits edit commands that replace the leading horizontal whitespace on the
+/// line starting at `line_start` while preserving the rest of the line (even
+/// with multi-byte UTF-8) and restoring the cursor to the end of `trimmed_len`.
+fn reindent_line_edits(
+    line_start: usize,
+    old_ws: &str,
+    target_indent: &str,
+    trimmed_len: usize,
+) -> Vec<EditCommand> {
+    let mut edits = Vec::new();
+    edits.push(EditCommand::MoveToPosition {
+        position: line_start,
+        select: false,
+    });
+    edits.extend(std::iter::repeat_n(
+        EditCommand::Delete,
+        old_ws.chars().count(),
+    ));
+    if !target_indent.is_empty() {
+        edits.push(EditCommand::InsertString(target_indent.to_string()));
+    }
+    edits.push(EditCommand::MoveToPosition {
+        position: line_start + target_indent.len() + trimmed_len,
+        select: false,
+    });
+    edits
+}
+
+/// Checks if the suffix right after `cursor` consists of optional horizontal
+/// whitespace, a single newline, optional horizontal whitespace, and a tracked
+/// auto-closed `}`. Returns `(rest_of_line_chars, closer_indent_chars, closer_pos)`.
+fn next_line_auto_closer(state: &EditState, cursor: usize) -> Option<(usize, usize, usize)> {
+    let after = &state.buffer[cursor..];
+    let rest_ws_bytes = after
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    if after.as_bytes().get(rest_ws_bytes) != Some(&b'\n') {
+        return None;
+    }
+    let next_line_start = rest_ws_bytes + 1;
+    let closer_ws_bytes = after[next_line_start..]
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let closer_pos = cursor + next_line_start + closer_ws_bytes;
+    state
+        .is_auto_closer(closer_pos)
+        .then_some((rest_ws_bytes, closer_ws_bytes, closer_pos))
+}
+
+/// Calculates the auto-indent level (in 2-space units) for a continuation line.
+/// Combines `{}` brace nesting, `switch` `case`/`default` labels, and unbraced
+/// control structures (like `if`, `else`, `for`, `while`, `do`, or function
+/// headers) that introduce an extra level of indentation.
+pub fn compute_indent_level(input: &str) -> usize {
+    #[derive(Clone, Copy)]
+    struct BraceFrame {
+        is_switch: bool,
+        case_active: bool,
+    }
+
+    let scan = lex::scan(input);
+    let mut brace_frames = Vec::<BraceFrame>::new();
     let mut dangling_depth = 0usize;
     // `(brace depth, dangling floor)`: an outer unbraced statement remains
     // active while the inner braced statement serving as its body is open.
-    let mut protected_dangling = Vec::<(i32, usize)>::new();
+    let mut protected_dangling = Vec::<(usize, usize)>::new();
     let starts_with_do = first_code_word(input).as_deref() == Some("do");
     let mut offset = 0usize;
 
@@ -718,21 +1250,33 @@ pub fn compute_indent_level(input: &str) -> usize {
                             // unbraced indentation level.
                             dangling_depth -= 1;
                         }
-                        brace_depth += 1;
+                        brace_frames.push(BraceFrame {
+                            is_switch: is_switch_brace_with_code(input, &scan.code, offset + i),
+                            case_active: false,
+                        });
                         if !bare_open_brace && dangling_depth > floor {
                             // In `if (x)\n  if (y) {`, retain the outer level
                             // until the inner compound statement closes.
-                            protected_dangling.push((brace_depth, dangling_depth));
+                            protected_dangling.push((brace_frames.len(), dangling_depth));
                         }
                     }
                     b'}' => {
-                        brace_depth = (brace_depth - 1).max(0);
-                        protected_dangling.retain(|&(depth, _)| depth <= brace_depth);
+                        brace_frames.pop();
+                        let depth = brace_frames.len();
+                        protected_dangling.retain(|&(d, _)| d <= depth);
                         dangling_depth = protected_dangling.last().map_or(0, |&(_, floor)| floor);
                     }
                     _ => {}
                 }
             }
+        }
+
+        if !has_brace
+            && let Some(frame) = brace_frames.last_mut()
+            && frame.is_switch
+            && is_switch_label_line(&code_line)
+        {
+            frame.case_active = true;
         }
 
         let floor = protected_dangling.last().map_or(0, |&(_, floor)| floor);
@@ -744,7 +1288,7 @@ pub fn compute_indent_level(input: &str) -> usize {
             // A top-level `while (...)` after a completed `do` body is waiting
             // for its mandatory semicolon, not for another statement body.
             let is_do_while_tail = starts_with_do
-                && brace_depth == 0
+                && brace_frames.is_empty()
                 && dangling_depth == 0
                 && first_code_word(&code_line).as_deref() == Some("while");
             if !is_do_while_tail {
@@ -760,7 +1304,8 @@ pub fn compute_indent_level(input: &str) -> usize {
         return 0;
     }
 
-    (brace_depth.max(0) as usize) + dangling_depth
+    let switch_case_depth = brace_frames.iter().filter(|f| f.case_active).count();
+    brace_frames.len() + switch_case_depth + dangling_depth
 }
 
 /// Menu proxy that exposes whether completion is active to [`CEditMode`].
@@ -852,9 +1397,11 @@ impl<M: Menu> Menu for TrackingMenu<M> {
     }
 }
 
-/// Wraps [`Emacs`] to auto-indent continuation lines: when Enter is pressed
-/// and the buffer is still incomplete, a newline plus `2 × compute_indent_level`
-/// spaces is inserted instead of a bare newline.
+/// Wraps [`Emacs`] with C-aware indentation and brace editing:
+/// - auto-indents continuation lines on Enter and splits `{|}` into an aligned block;
+/// - auto-pairs `{}` in code positions with overtype, next-line collapse, and paired Backspace;
+/// - aligns manually typed `}` to the matching unclosed `{` (supporting Shift/AltGr modifiers);
+/// - auto-aligns `case ...:` / `default:` labels in `switch` blocks and `else` lines.
 pub struct CEditMode {
     inner: Emacs,
     /// Shared with [`CHighlighter`], which snapshots the buffer and cursor on
@@ -873,55 +1420,297 @@ impl CEditMode {
             menu_active,
         }
     }
+
+    fn emit_edits(state: &mut EditState, edits: Vec<EditCommand>) -> ReedlineEvent {
+        state.apply_edits(&edits);
+        ReedlineEvent::Edit(edits)
+    }
+
+    fn handle_enter(&self, state: &mut EditState) -> Option<ReedlineEvent> {
+        // Reedline gives active completion menus first refusal on Enter;
+        // preserve that behavior instead of inserting a line.
+        if self.menu_active.load(Ordering::Relaxed) {
+            return Some(ReedlineEvent::Enter);
+        }
+
+        let cursor = EditState::clamp_cursor(&state.buffer, state.cursor);
+        let before_cursor = &state.buffer[..cursor];
+        let after_cursor = &state.buffer[cursor..];
+        let line_start = before_cursor.rfind('\n').map_or(0, |i| i + 1);
+        let current_prefix = &before_cursor[line_start..];
+
+        // Enter directly between `{` and `}` opens an indented block body with
+        // the closing `}` aligned under the opening line.
+        if before_cursor.ends_with('{')
+            && after_cursor.starts_with('}')
+            && is_code_position(before_cursor)
+        {
+            let outer_indent = line_leading_whitespace(&state.buffer, cursor).to_string();
+            let inner_indent = format!("{outer_indent}  ");
+            let move_back = 1 + outer_indent.chars().count();
+            let mut edits = vec![EditCommand::InsertString(format!(
+                "\n{inner_indent}\n{outer_indent}"
+            ))];
+            edits.extend(std::iter::repeat_n(
+                EditCommand::MoveLeft { select: false },
+                move_back,
+            ));
+            return Some(Self::emit_edits(state, edits));
+        }
+
+        // Align a bare `else` line to its matching `if` before breaking the line.
+        if let Some(old_ws) = is_bare_else_prefix(current_prefix)
+            && is_code_position(before_cursor)
+            && let Some(target_indent) = matching_if_indent(&state.buffer[..line_start])
+            && target_indent != old_ws
+        {
+            let target_indent = target_indent.to_string();
+            let mut edits = reindent_line_edits(line_start, old_ws, &target_indent, "else".len());
+            edits.push(EditCommand::InsertString(format!("\n{target_indent}  ")));
+            return Some(Self::emit_edits(state, edits));
+        }
+
+        let inside_auto_block = state.has_auto_closer_at_or_after(cursor)
+            && matching_open_brace_offset(before_cursor).is_some();
+        if is_incomplete(&state.buffer) || inside_auto_block {
+            let depth = compute_indent_level(before_cursor);
+            let indent = "  ".repeat(depth);
+            return Some(Self::emit_edits(
+                state,
+                vec![EditCommand::InsertString(format!("\n{indent}"))],
+            ));
+        }
+
+        None
+    }
+
+    fn handle_open_brace(&self, state: &mut EditState) -> Option<ReedlineEvent> {
+        let cursor = EditState::clamp_cursor(&state.buffer, state.cursor);
+        let before_cursor = &state.buffer[..cursor];
+        let after_cursor = &state.buffer[cursor..];
+        if !is_code_position(before_cursor) {
+            return None;
+        }
+
+        let line_start = before_cursor.rfind('\n').map_or(0, |i| i + 1);
+        let current_prefix = &before_cursor[line_start..];
+
+        // Auto-pair `{}` only when nothing word-like follows the cursor, so
+        // wrapping existing code does not drop a stray `}` in front of it.
+        let should_auto_close = after_cursor
+            .chars()
+            .next()
+            .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '}' | ')' | ']' | ';' | ','));
+
+        let mut edits = Vec::new();
+        if !current_prefix.is_empty() && current_prefix.chars().all(char::is_whitespace) {
+            if let Some(header_indent) = dangling_header_indent(&state.buffer[..line_start])
+                && header_indent != current_prefix
+            {
+                let header_indent = header_indent.to_string();
+                edits.extend(std::iter::repeat_n(
+                    EditCommand::Backspace,
+                    current_prefix.chars().count(),
+                ));
+                if !header_indent.is_empty() {
+                    edits.push(EditCommand::InsertString(header_indent));
+                }
+            }
+        } else if let Some(old_ws) = is_bare_else_prefix(current_prefix)
+            && let Some(target_indent) = matching_if_indent(&state.buffer[..line_start])
+            && target_indent != old_ws
+        {
+            let target_indent = target_indent.to_string();
+            edits.extend(reindent_line_edits(
+                line_start,
+                old_ws,
+                &target_indent,
+                "else".len(),
+            ));
+        }
+
+        if should_auto_close {
+            edits.push(EditCommand::InsertString("{}".to_string()));
+            edits.push(EditCommand::MoveLeft { select: false });
+            let event = Self::emit_edits(state, edits);
+            let closer_pos = state.cursor;
+            state.record_auto_closer(closer_pos);
+            return Some(event);
+        }
+
+        if !edits.is_empty() {
+            edits.push(EditCommand::InsertChar('{'));
+            return Some(Self::emit_edits(state, edits));
+        }
+        None
+    }
+
+    fn handle_close_brace(&self, state: &mut EditState) -> Option<ReedlineEvent> {
+        let cursor = EditState::clamp_cursor(&state.buffer, state.cursor);
+        let before_cursor = &state.buffer[..cursor];
+        let after_cursor = &state.buffer[cursor..];
+        if !is_code_position(before_cursor) {
+            return None;
+        }
+
+        // Overtype an immediately following auto-inserted `}`.
+        if after_cursor.starts_with('}') && state.is_auto_closer(cursor) {
+            state.consume_auto_closer(cursor);
+            return Some(Self::emit_edits(
+                state,
+                vec![EditCommand::MoveRight { select: false }],
+            ));
+        }
+
+        let line_start = before_cursor.rfind('\n').map_or(0, |i| i + 1);
+        let current_prefix = &before_cursor[line_start..];
+
+        // On a whitespace-only line directly above an auto-inserted `}` line,
+        // collapse the redundant blank line and step past the closing `}`.
+        if current_prefix.chars().all(char::is_whitespace)
+            && let Some((rest_ws, closer_ws, closer_pos)) = next_line_auto_closer(state, cursor)
+        {
+            let prefix_chars = current_prefix.chars().count();
+            state.consume_auto_closer(closer_pos);
+            let mut edits = vec![EditCommand::Backspace; prefix_chars];
+            edits.extend(std::iter::repeat_n(EditCommand::Delete, rest_ws + 1));
+            edits.extend(std::iter::repeat_n(
+                EditCommand::MoveRight { select: false },
+                closer_ws + 1,
+            ));
+            return Some(Self::emit_edits(state, edits));
+        }
+
+        // Manual `}` on an indented blank line: align directly with the line
+        // that opened the matching `{`.
+        if !current_prefix.is_empty()
+            && current_prefix.chars().all(char::is_whitespace)
+            && let Some(open_pos) = matching_open_brace_offset(&state.buffer[..line_start])
+        {
+            let prefix_chars = current_prefix.chars().count();
+            let target_indent =
+                line_leading_whitespace(&state.buffer[..line_start], open_pos).to_string();
+            let mut edits = vec![EditCommand::Backspace; prefix_chars];
+            edits.push(EditCommand::InsertString(format!("{target_indent}}}")));
+            return Some(Self::emit_edits(state, edits));
+        }
+
+        None
+    }
+
+    fn handle_colon(&self, state: &mut EditState) -> Option<ReedlineEvent> {
+        let cursor = EditState::clamp_cursor(&state.buffer, state.cursor);
+        let before_cursor = &state.buffer[..cursor];
+        if !is_code_position(before_cursor) {
+            return None;
+        }
+
+        let line_start = before_cursor.rfind('\n').map_or(0, |i| i + 1);
+        let current_prefix = &before_cursor[line_start..];
+        let (old_ws, label_text) = switch_case_label_prefix(current_prefix)?;
+        let open_pos = matching_open_brace_offset(&state.buffer[..line_start])?;
+        if !is_switch_brace(&state.buffer[..line_start], open_pos) {
+            return None;
+        }
+
+        let switch_indent = line_leading_whitespace(&state.buffer[..line_start], open_pos);
+        let target_indent = format!("{switch_indent}  ");
+        if old_ws == target_indent {
+            return None;
+        }
+
+        let mut edits = reindent_line_edits(line_start, old_ws, &target_indent, label_text.len());
+        edits.push(EditCommand::InsertChar(':'));
+        Some(Self::emit_edits(state, edits))
+    }
+
+    fn handle_space(&self, state: &mut EditState) -> Option<ReedlineEvent> {
+        let cursor = EditState::clamp_cursor(&state.buffer, state.cursor);
+        let before_cursor = &state.buffer[..cursor];
+        if !is_code_position(before_cursor) {
+            return None;
+        }
+
+        let line_start = before_cursor.rfind('\n').map_or(0, |i| i + 1);
+        let current_prefix = &before_cursor[line_start..];
+        let old_ws = is_bare_else_prefix(current_prefix)?;
+        let target_indent = matching_if_indent(&state.buffer[..line_start])?;
+        if old_ws == target_indent {
+            return None;
+        }
+
+        let target_indent = target_indent.to_string();
+        let mut edits = reindent_line_edits(line_start, old_ws, &target_indent, "else".len());
+        edits.push(EditCommand::InsertChar(' '));
+        Some(Self::emit_edits(state, edits))
+    }
+
+    fn handle_backspace(&self, state: &mut EditState) -> Option<ReedlineEvent> {
+        let cursor = EditState::clamp_cursor(&state.buffer, state.cursor);
+        let before_cursor = &state.buffer[..cursor];
+        let after_cursor = &state.buffer[cursor..];
+        if before_cursor.ends_with('{')
+            && after_cursor.starts_with('}')
+            && state.is_auto_closer(cursor)
+        {
+            return Some(Self::emit_edits(
+                state,
+                vec![EditCommand::Backspace, EditCommand::Delete],
+            ));
+        }
+        None
+    }
 }
 
 impl EditMode for CEditMode {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let raw: Event = event.into();
         if let Event::Key(KeyEvent {
-            code,
-            modifiers: KeyModifiers::NONE,
-            ..
+            code, modifiers, ..
         }) = &raw
         {
-            if *code == KeyCode::Enter {
-                // Reedline gives active completion menus first refusal on
-                // Enter; preserve that behavior instead of inserting a line.
-                if self.menu_active.load(Ordering::Relaxed) {
-                    return ReedlineEvent::Enter;
+            let handled = match (*code, *modifiers) {
+                (KeyCode::Enter, KeyModifiers::NONE) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.handle_enter(&mut state)
                 }
-
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if is_incomplete(&state.buffer) {
-                    let cursor = state.cursor.min(state.buffer.len());
-                    let depth = compute_indent_level(&state.buffer[..cursor]);
-                    let indent = "  ".repeat(depth);
-                    return ReedlineEvent::Edit(vec![EditCommand::InsertString(format!(
-                        "\n{indent}"
-                    ))]);
+                (KeyCode::Char('{'), mods) if is_plain_text_modifier(mods) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.handle_open_brace(&mut state)
                 }
-            } else if *code == KeyCode::Char('}') {
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let cursor = state.cursor.min(state.buffer.len());
-                let before_cursor = &state.buffer[..cursor];
-                let line_start = before_cursor.rfind('\n').map_or(0, |i| i + 1);
-                let current_prefix = &before_cursor[line_start..];
-                if !current_prefix.is_empty() && current_prefix.chars().all(char::is_whitespace) {
-                    let target_depth =
-                        compute_indent_level(&state.buffer[..line_start]).saturating_sub(1);
-                    let indent = "  ".repeat(target_depth);
-
-                    let mut edits = vec![EditCommand::Backspace; current_prefix.chars().count()];
-                    edits.push(EditCommand::InsertString(format!("{indent}}}")));
-                    return ReedlineEvent::Edit(edits);
+                (KeyCode::Char('}'), mods) if is_plain_text_modifier(mods) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.handle_close_brace(&mut state)
                 }
+                (KeyCode::Char(':'), mods) if is_plain_text_modifier(mods) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.handle_colon(&mut state)
+                }
+                (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.handle_space(&mut state)
+                }
+                (KeyCode::Backspace, KeyModifiers::NONE) => {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.handle_backspace(&mut state)
+                }
+                _ => None,
+            };
+            if let Some(result) = handled {
+                return result;
             }
         }
-        // Re-wrap and delegate to the inner Emacs mode for everything else.
+        // Re-wrap and delegate to the inner Emacs mode for everything else,
+        // keeping the shared EditState synchronized across batched keystrokes.
         // The TryFrom can only fail for KeyRelease, which reedline already
         // filters out before calling parse_event.
         let re_wrapped = ReedlineRawEvent::try_from(raw).expect("non-release event");
-        self.inner.parse_event(re_wrapped)
+        let result = self.inner.parse_event(re_wrapped);
+        if let ReedlineEvent::Edit(ref edits) = result {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.apply_edits(edits);
+        }
+        result
     }
 
     fn edit_mode(&self) -> PromptEditMode {
@@ -1250,6 +2039,7 @@ mod tests {
         let state = Arc::new(Mutex::new(EditState {
             buffer: text.to_string(),
             cursor: text.len(),
+            ..Default::default()
         }));
         let menu_active = Arc::new(AtomicBool::new(false));
         let mut mode = CEditMode::new(Emacs::default(), state, menu_active);
@@ -1279,6 +2069,7 @@ mod tests {
         let state = Arc::new(Mutex::new(EditState {
             buffer: text.to_string(),
             cursor,
+            ..Default::default()
         }));
         let menu_active = Arc::new(AtomicBool::new(false));
         let mut mode = CEditMode::new(Emacs::default(), state, menu_active);
@@ -1309,6 +2100,7 @@ mod tests {
         let state = Arc::new(Mutex::new(EditState {
             buffer: text.to_string(),
             cursor: 2,
+            ..Default::default()
         }));
         let menu_active = Arc::new(AtomicBool::new(false));
         let mut mode = CEditMode::new(Emacs::default(), state, menu_active);
@@ -1331,6 +2123,7 @@ mod tests {
         let state = Arc::new(Mutex::new(EditState {
             buffer: text.to_string(),
             cursor,
+            ..Default::default()
         }));
         let menu_active = Arc::new(AtomicBool::new(false));
         let mut mode = CEditMode::new(Emacs::default(), state, menu_active);
@@ -1352,6 +2145,7 @@ mod tests {
         let state = Arc::new(Mutex::new(EditState {
             buffer: text.to_string(),
             cursor: text.len(),
+            ..Default::default()
         }));
         let menu_active = Arc::new(AtomicBool::new(true));
         let mut mode = CEditMode::new(Emacs::default(), state, menu_active);
@@ -1383,5 +2177,328 @@ mod tests {
         assert!(!control_header_awaits_body("if (x) puts(\"hi\");"));
         // String literal containing keyword 'if' shouldn't confuse control header detection
         assert!(!control_header_awaits_body("printf(\"if (x)\");"));
+    }
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> ReedlineRawEvent {
+        ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(code, modifiers))).unwrap()
+    }
+
+    fn type_text(mode: &mut CEditMode, text: &str) {
+        for ch in text.chars() {
+            let event = match ch {
+                '\n' => key_event(KeyCode::Enter, KeyModifiers::NONE),
+                '{' | '}' | ':' => key_event(KeyCode::Char(ch), KeyModifiers::SHIFT),
+                _ => key_event(KeyCode::Char(ch), KeyModifiers::NONE),
+            };
+            let _ = mode.parse_event(event);
+        }
+    }
+
+    #[test]
+    fn c_edit_mode_dedents_closing_brace_with_shift_and_altgr_modifiers() {
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ] {
+            let text = "int add(int a, int b) {\n  return a + b;\n  ";
+            let state = Arc::new(Mutex::new(EditState {
+                buffer: text.to_string(),
+                cursor: text.len(),
+                ..Default::default()
+            }));
+            let mut mode = CEditMode::new(
+                Emacs::default(),
+                Arc::clone(&state),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let event = mode.parse_event(key_event(KeyCode::Char('}'), modifiers));
+            assert_eq!(
+                event,
+                ReedlineEvent::Edit(vec![
+                    EditCommand::Backspace,
+                    EditCommand::Backspace,
+                    EditCommand::InsertString("}".to_string()),
+                ]),
+                "modifiers={modifiers:?}"
+            );
+            assert_eq!(
+                state.lock().unwrap().buffer,
+                "int add(int a, int b) {\n  return a + b;\n}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_edit_mode_aligns_closing_brace_to_matching_open_brace_and_ignores_non_code() {
+        // Custom 4-space indentation aligns `}` directly under the opening line.
+        let text = "int f(int x) {\n    if (x) {\n        return 1;\n        ";
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: text.to_string(),
+            cursor: text.len(),
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let _ = mode.parse_event(key_event(KeyCode::Char('}'), KeyModifiers::SHIFT));
+        assert_eq!(
+            state.lock().unwrap().buffer,
+            "int f(int x) {\n    if (x) {\n        return 1;\n    }"
+        );
+
+        // Inside a switch case body (4 spaces), `}` aligns all the way back to `switch` (0 spaces).
+        let sw = "switch (x) {\n  case 1:\n    break;\n    ";
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: sw.to_string(),
+            cursor: sw.len(),
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let _ = mode.parse_event(key_event(KeyCode::Char('}'), KeyModifiers::SHIFT));
+        assert_eq!(
+            state.lock().unwrap().buffer,
+            "switch (x) {\n  case 1:\n    break;\n}"
+        );
+
+        // Inside a multiline block comment, `}` is plain text and must not dedent.
+        let comment = "int f(void) {\n  /*\n  ";
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: comment.to_string(),
+            cursor: comment.len(),
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Char('}'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('}')])
+        );
+
+        // Without an unclosed `{`, `}` must not delete indentation.
+        let no_brace = "if (x)\n  ";
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: no_brace.to_string(),
+            cursor: no_brace.len(),
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Char('}'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('}')])
+        );
+    }
+
+    #[test]
+    fn c_edit_mode_auto_pairs_braces_splits_enter_overtypes_and_deletes_pair() {
+        let state = Arc::new(Mutex::new(EditState::default()));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // `{` auto-closes to `{|}` and Backspace deletes both braces atomically.
+        type_text(&mut mode, "int x = {");
+        assert_eq!(state.lock().unwrap().buffer, "int x = {}");
+        assert_eq!(state.lock().unwrap().cursor, 9);
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Backspace, KeyModifiers::NONE)),
+            ReedlineEvent::Edit(vec![EditCommand::Backspace, EditCommand::Delete])
+        );
+        assert_eq!(state.lock().unwrap().buffer, "int x = ");
+        assert_eq!(state.lock().unwrap().cursor, 8);
+
+        // Single-line `{1, 2}` overtypes the auto-closed `}` without doubling it.
+        type_text(&mut mode, "{1, 2};");
+        assert_eq!(state.lock().unwrap().buffer, "int x = {1, 2};");
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Enter, KeyModifiers::NONE)),
+            ReedlineEvent::Enter
+        );
+
+        // `{` inside a string literal or directly before an identifier does not auto-close.
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: "\"hi".to_string(),
+            cursor: 3,
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Char('{'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('{')])
+        );
+
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: "foo();".to_string(),
+            cursor: 0,
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Char('{'), KeyModifiers::SHIFT)),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar('{')])
+        );
+    }
+
+    #[test]
+    fn c_edit_mode_syncs_state_across_batched_keystrokes() {
+        // Simulate an entire multiline function arriving in one batch with no
+        // intermediate highlighter repaint.
+        let state = Arc::new(Mutex::new(EditState::default()));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        type_text(
+            &mut mode,
+            "int add(int a, int b) {\nint c = a + b;\nreturn c;\n}",
+        );
+        assert_eq!(
+            state.lock().unwrap().buffer,
+            "int add(int a, int b) {\n  int c = a + b;\n  return c;\n}"
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Enter, KeyModifiers::NONE)),
+            ReedlineEvent::Enter
+        );
+    }
+
+    #[test]
+    fn c_edit_mode_indents_and_dedents_switch_cases_and_default() {
+        assert_eq!(compute_indent_level("switch (x) {"), 1);
+        assert_eq!(compute_indent_level("switch (x) {\n  case 1:"), 2);
+        assert_eq!(
+            compute_indent_level("switch (x) {\n  case 1:\n    break;"),
+            2
+        );
+        assert_eq!(compute_indent_level("switch (x) {\n  case 1: {"), 2);
+        assert_eq!(
+            compute_indent_level("switch (x) {\n  case 1: {\n    break;\n  }"),
+            1
+        );
+
+        let state = Arc::new(Mutex::new(EditState::default()));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        type_text(
+            &mut mode,
+            "switch (x) {\ncase '中':\nfoo();\nbreak;\ncase cond ? 1 : 2:\nbar();\ndefault:\nbaz();\n}",
+        );
+        assert_eq!(
+            state.lock().unwrap().buffer,
+            "switch (x) {\n  case '中':\n    foo();\n    break;\n  case cond ? 1 : 2:\n    bar();\n  default:\n    baz();\n}"
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Enter, KeyModifiers::NONE)),
+            ReedlineEvent::Enter
+        );
+    }
+
+    #[test]
+    fn c_edit_mode_aligns_else_and_allman_open_brace() {
+        // Allman `{` aligns under `int sign(int x)`, and over-indented `else`
+        // snaps back to align with `if (x > 0)`.
+        let state = Arc::new(Mutex::new(EditState::default()));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        type_text(
+            &mut mode,
+            "int sign(int x)\n{\nif (x > 0)\nreturn 1;\n  else\nreturn -1;\n}",
+        );
+        assert_eq!(
+            state.lock().unwrap().buffer,
+            "int sign(int x)\n{\n  if (x > 0)\n    return 1;\n  else\n    return -1;\n}"
+        );
+
+        // Nested unbraced `if`: `else` attaches to the inner `if (y)`.
+        let text = "if (x)\n  if (y)\n    foo();\nelse";
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: text.to_string(),
+            cursor: text.len(),
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let _ = mode.parse_event(key_event(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            state.lock().unwrap().buffer,
+            "if (x)\n  if (y)\n    foo();\n  else "
+        );
+
+        // `else_var` is an ordinary identifier, not the `else` keyword.
+        let text = "if (x)\n  foo();\n  else_var";
+        let state = Arc::new(Mutex::new(EditState {
+            buffer: text.to_string(),
+            cursor: text.len(),
+            ..Default::default()
+        }));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Char(' '), KeyModifiers::NONE)),
+            ReedlineEvent::Edit(vec![EditCommand::InsertChar(' ')])
+        );
+    }
+
+    #[test]
+    fn c_edit_mode_clears_auto_closers_on_external_buffer_replacement() {
+        let state = Arc::new(Mutex::new(EditState::default()));
+        let highlighter = CHighlighter::new(false, Arc::clone(&state));
+        let mut mode = CEditMode::new(
+            Emacs::default(),
+            Arc::clone(&state),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Open an auto-paired block so `auto_closers` is non-empty.
+        type_text(&mut mode, "int f(void) {\n");
+        assert!(!state.lock().unwrap().auto_closers.is_empty());
+
+        // Recalling a different complete function from history clears tracked auto-closers,
+        // so Enter submits immediately even if the cursor sits on line 2.
+        let recalled = "int g(void) {\n  return 7;\n}";
+        let cursor = recalled.find("return 7;").unwrap() + "return 7;".len();
+        let _ = highlighter.highlight(recalled, cursor);
+        assert!(state.lock().unwrap().auto_closers.is_empty());
+        assert_eq!(
+            mode.parse_event(key_event(KeyCode::Enter, KeyModifiers::NONE)),
+            ReedlineEvent::Enter
+        );
     }
 }
