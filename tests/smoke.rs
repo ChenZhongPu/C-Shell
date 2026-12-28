@@ -3504,12 +3504,32 @@ fn resident_rejects_variable_length_arrays_and_busy_type_redefinition() {
         return;
     }
     let output = resident_evals(15, &["int n = 3;", "int v[n];"]);
-    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "expected VLA session variable to be rejected\nstdout: {stdout}\nstderr: {stderr}"
+    );
     assert!(stderr.contains("variable length array"), "{stderr}");
     assert!(
-        !stderr.contains("cs_p"),
+        !stderr.contains("cs_p") && !stderr.contains("cs_vla"),
         "generated names leaked into diagnostics: {stderr}"
+    );
+
+    // Pointers to variably-modified types are also rejected at session scope.
+    let vm_output = resident_evals(15, &["int n = 3;", "int (*vp)[n];"]);
+    let vm_stderr = String::from_utf8_lossy(&vm_output.stderr);
+    assert!(
+        !vm_output.status.success(),
+        "expected variably-modified pointer session variable to be rejected\nstderr: {vm_stderr}"
+    );
+    assert!(
+        vm_stderr.contains("variably modified") || vm_stderr.contains("variable length array"),
+        "{vm_stderr}"
+    );
+    assert!(
+        !vm_stderr.contains("cs_p") && !vm_stderr.contains("cs_vla"),
+        "generated names leaked into diagnostics: {vm_stderr}"
     );
 
     let output = resident_evals(

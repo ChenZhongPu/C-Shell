@@ -424,6 +424,7 @@ enum Body<'a> {
 }
 
 struct Assembled {
+    step: usize,
     src: String,
     new_start_line: usize,
     new_line_count: usize,
@@ -748,8 +749,12 @@ impl Resident {
                     );
                     // Allocate before evaluating the initializer: references
                     // to this object (including &self) must use its final address.
+                    // The unreferenced `extern` declaration turns any VLA or
+                    // variably-modified session variable into a hard ISO C
+                    // constraint error regardless of LLVM version or `-Werror`
+                    // flag handling (C99/C11/C17/C23 6.7.6.2p2).
                     src.push_str(&format!(
-                        "    {storage_decl};\n    cs_slot[{slot}] = malloc(sizeof(*{pointer}));\n    if (!cs_slot[{slot}]) abort();\n    {pointer} = cs_slot[{slot}];\n",
+                        "    {storage_decl};\n    extern __typeof__(*{pointer}) cs_vla_{step}_{slot};\n    cs_slot[{slot}] = malloc(sizeof(*{pointer}));\n    if (!cs_slot[{slot}]) abort();\n    {pointer} = cs_slot[{slot}];\n",
                     ));
                     bindings.push((pointer.clone(), var.name.clone()));
                     if var.initializer().is_some() {
@@ -779,6 +784,7 @@ impl Resident {
 
         let src = bindings::rewrite(&src, &fn_name, &bindings);
         Assembled {
+            step,
             src,
             new_start_line,
             new_line_count,
@@ -906,9 +912,14 @@ impl Resident {
             .bindings
             .iter()
             .flat_map(|(pointer, name)| {
+                let slot_suffix = pointer.strip_prefix("cs_p").unwrap_or("");
                 [
                     (pointer.clone(), name.as_str()),
-                    (pointer.replacen("cs_p", "cs_init", 1), name.as_str()),
+                    (format!("cs_init{slot_suffix}"), name.as_str()),
+                    (
+                        format!("cs_vla_{}_{slot_suffix}", assembled.step),
+                        name.as_str(),
+                    ),
                 ]
             })
             .collect();
@@ -1218,6 +1229,7 @@ impl Resident {
             ));
             let src = bindings::rewrite(&src, &fn_name, &bindings);
             let assembled = Assembled {
+                step: number,
                 src,
                 new_start_line,
                 new_line_count,

@@ -601,13 +601,13 @@ impl Toolchain {
     }
 
     /// Driver arguments for spawning `clang-repl` in C mode with c-shell's
-    /// warning and VLA diagnostics enabled.
+    /// warning diagnostics enabled.
     pub fn clang_repl_args(&self) -> Vec<String> {
         let mut args = vec!["--Xcc=-xc".to_string()];
         if !self.std.is_empty() {
             args.push(format!("--Xcc=-std={}", self.std));
         }
-        for flag in COMMON_WARNING_FLAGS.iter().copied().chain(["-Werror=vla"]) {
+        for flag in COMMON_WARNING_FLAGS {
             args.push(format!("--Xcc={flag}"));
         }
         args
