@@ -4,7 +4,7 @@ Settled architecture decisions, the one big open problem, and the traps buried
 in the code that you must know about before changing it. README is for users;
 this file is for whoever develops the tool next.
 
-Status: v0.6.1 working, English/Chinese UI. Supported compilers: FTLC (default
+Status: v0.6.2 working, English/Chinese UI. Supported compilers: FTLC (default
 when available), Clang, and GNU GCC across Linux, macOS, and Windows. The
 default test run includes unit and end-to-end smoke tests; a real-compiler
 performance benchmark is ignored by default. Native CI covers Linux

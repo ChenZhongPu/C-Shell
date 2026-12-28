@@ -45,7 +45,7 @@
 Start `c-shell` and type C directly at the prompt:
 
 ```text
-c-shell 0.6.1  ·  gcc (GCC) 16.1.1 (default std gnu23)
+c-shell 0.6.2  ·  gcc (GCC) 16.1.1 (default std gnu23)
 In [1]: int x = 41;
 In [2]: x + 1
 Out[2]: 42
