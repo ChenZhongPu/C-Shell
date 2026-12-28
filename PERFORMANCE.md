@@ -1,11 +1,60 @@
 # Evaluation Performance
 
-Every ordinary query still compiles and runs the complete retained C program.
-The optimization caches a compiler-confirmed printing strategy, never an
-executable, expression result, or initialized C state. No new shell commands
-are needed.
+Every ordinary query in default replay mode compiles and runs the complete
+retained C program. Two factors keep interactive latency low: choosing a fast
+single-process compiler ([FTLC](https://github.com/rysana-os/ftlc) by default),
+and caching a compiler-confirmed printing strategy (never an executable,
+expression result, or initialized C state). No new shell commands are needed.
 
-## Real-compiler measurement
+## Replay scaling with retained statements (0–1000)
+
+A common concern with full-program replay is whether compile time degrades as
+a session accumulates hundreds of statements (for example, 200 retained
+statements). Measured on Linux (`x86_64`) with the release test profile using
+`benchmark_replay_scaling` (median of 9 runs after warmup; mixed declarations
+and arithmetic updates, followed by evaluating `base + 1`):
+
+| Retained statements | FTLC `0.4.28` compile / total (ms) | GCC `16.2.1` compile / total (ms) | Clang `23.1.7` compile / total (ms) |
+|---:|---:|---:|---:|
+| 0 | 30.6 / 26.1 | 46.7 / 57.1 | 61.0 / 57.9 |
+| 50 | 25.7 / 31.3 | 46.3 / 56.9 | 66.2 / 67.3 |
+| 100 | 30.9 / 31.8 | 55.9 / 51.6 | 61.0 / 57.4 |
+| 200 | 26.1 / 31.6 | 51.0 / 56.2 | 66.4 / 66.6 |
+| 500 | 30.8 / 36.7 | 56.0 / 56.4 | 56.1 / 61.9 |
+| 1000 | 30.8 / 36.9 | 61.1 / 61.8 | 61.6 / 62.4 |
+
+*(Note: `c-shell`'s deadline-aware child-process polling rounds wait checks to
+~5 ms steps, so small differences between adjacent rows and between isolated
+`compile_ms` and `total_ms` fall within one poll interval. Direct compiler
+invocations without polling measure ~17–23 ms for FTLC, ~43–48 ms for GCC, and
+~53–54 ms for Clang from 0 to 200 statements.)*
+
+Key takeaways:
+
+- **200 statements add almost no noticeable compile-time overhead.** Fixed
+  per-invocation costs (process launch, parsing the pre-included standard
+  headers and runtime prelude, and linking) dominate over compiling a few
+  hundred lines of ordinary C. Even at 1,000 statements, total latency grows
+  only slightly.
+- **FTLC cuts replay latency roughly in half** (~30 ms end-to-end vs ~56–67 ms
+  for GCC/Clang) because it compiles in a single process without spawning
+  separate assemblers or external linkers.
+- **What actually slows down replay is runtime work, not statement count.**
+  If earlier statements contain expensive loops or I/O that must re-execute on
+  every turn, use `--resident` (with Clang or GCC) to keep state live in a
+  resident runner instead of replaying it.
+
+Run this scaling benchmark on your machine with:
+
+```sh
+# With ftlc on PATH (default)
+env -u CC cargo test --release --bin c-shell benchmark_replay_scaling -- --ignored --nocapture
+# Or compare explicitly against GCC / Clang
+CC=gcc cargo test --release --bin c-shell benchmark_replay_scaling -- --ignored --nocapture
+CC=clang cargo test --release --bin c-shell benchmark_replay_scaling -- --ignored --nocapture
+```
+
+## Strategy-cache measurement (before / after)
 
 Measured on Linux with `cc (GCC) 16.2.1 20260810`, using the Rust debug test
 profile. The baseline is v0.3.2 (`487c88d`) with the same measurement harness,

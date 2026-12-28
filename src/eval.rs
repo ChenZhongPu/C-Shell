@@ -2173,6 +2173,61 @@ mod tests {
         }
     }
 
+    /// Measure how full-program replay compile time and total evaluation time
+    /// scale from 0 to 1000 retained statements on the selected compiler.
+    #[test]
+    #[ignore = "real-compiler performance measurement"]
+    fn benchmark_replay_scaling() {
+        let tc = crate::toolchain::Toolchain::detect(None, None).unwrap();
+        println!("compiler: {}", tc.version);
+        println!("statements,compile_ms,total_ms");
+        // Warm up compiler binaries and OS caches before timing count = 0.
+        let warm_ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+        let warm_session = Session::default();
+        for _ in 0..3 {
+            let _ = warm_ev.eval(&warm_session, "1 + 1").unwrap();
+        }
+        for count in [0, 50, 100, 200, 500, 1000] {
+            let mut session = Session::default();
+            session.commit("int base = 1;", Slot::Stmt);
+            for i in 0..count {
+                let stmt = match i % 4 {
+                    0 => format!("int v_{i} = {i};"),
+                    1 => format!("double d_{i} = {i} * 0.5;"),
+                    2 => format!("v_{} += {i};", i - 2),
+                    _ => format!("int s_{i} = v_{} + (int)d_{};", i - 3, i - 2),
+                };
+                session.commit(&stmt, Slot::Stmt);
+            }
+            let ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+            let prog = codegen::build(&session, "base + 1", Slot::Expr);
+            // Warm up once per size.
+            let _ = ev.compile_text(&prog.src).expect("warmup compile");
+            let Eval::Done(warm) = ev.eval(&session, "base + 1").unwrap() else {
+                panic!("warmup eval failed");
+            };
+            assert_eq!(warm.value.as_deref(), Some("2"));
+
+            let mut compile_ms = Vec::new();
+            let mut total_ms = Vec::new();
+            for _ in 0..9 {
+                let t0 = std::time::Instant::now();
+                let _ = ev.compile_text(&prog.src).expect("compile");
+                compile_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = std::time::Instant::now();
+                let Eval::Done(out) = ev.eval(&session, "base + 1").unwrap() else {
+                    panic!("eval failed");
+                };
+                assert_eq!(out.value.as_deref(), Some("2"));
+                total_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            compile_ms.sort_by(f64::total_cmp);
+            total_ms.sort_by(f64::total_cmp);
+            println!("{count},{:.2},{:.2}", compile_ms[4], total_ms[4]);
+        }
+    }
+
     #[test]
     fn timeit_calibration_bounds_growth_and_honors_target_and_limit() {
         assert_eq!(next_timeit_loops(1, 0, 100_000_000), Some(10));
