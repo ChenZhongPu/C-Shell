@@ -19,8 +19,8 @@
 //!   output and recovering cleanly from crashes, timeouts, or output overflow
 //!   by restarting `clang-repl` and replaying the committed journal.
 
-use super::{Eval, Evaluator, Outcome, describe_abnormal, split_new};
-use crate::codegen::{self, M_DIM, M_NEW, M_SYNC, Slot};
+use super::{Eval, EvalContext, Outcome, describe_abnormal, split_new};
+use crate::codegen::{self, ExprWrapper, M_DIM, M_NEW, M_SYNC, Slot};
 use crate::decl::{self, Analysis, FileItem, FuncDef, ItemKind, Plan, VarDecl};
 use crate::session::Session;
 use crate::toolchain::include_directive;
@@ -59,6 +59,33 @@ struct RunResult {
     err: Vec<u8>,
     truncated: bool,
     end: End,
+}
+
+struct SyncedRun {
+    out_str: String,
+    err_str: String,
+    truncated: bool,
+    end: End,
+    duration: Duration,
+}
+
+fn describe_end(end: &End, truncated: bool, timeout: Duration) -> Option<String> {
+    match end {
+        End::Interrupted => Some(i18n::text("program-interrupted")),
+        End::Timeout => Some(i18n::text_with(
+            "program-killed",
+            &[("seconds", timeout.as_secs().to_string())],
+        )),
+        End::Exited(status) => status
+            .as_ref()
+            .and_then(describe_abnormal)
+            .or_else(|| Some(i18n::text("program-exited-early"))),
+        End::Done if truncated => Some(i18n::text_with(
+            "program-output-truncated",
+            &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
+        )),
+        End::Done => None,
+    }
 }
 
 struct ReplProcess {
@@ -148,8 +175,8 @@ fn strip_sync_tail(bytes: &[u8], marker: &[u8]) -> String {
 }
 
 impl ReplProcess {
-    fn spawn(ev: &Evaluator) -> Result<Self> {
-        let prelude_path = ev.dir.path().join("prelude.h");
+    fn spawn(ctx: &EvalContext) -> Result<Self> {
+        let prelude_path = ctx.dir.path().join("prelude.h");
         if !prelude_path.exists() {
             std::fs::write(&prelude_path, codegen::resident_prelude(SLOT_CAP))
                 .context("cannot write clang-repl prelude")?;
@@ -163,11 +190,11 @@ impl ReplProcess {
             SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
         }
 
-        let mut command = Command::new(&ev.tc.path);
+        let mut command = Command::new(&ctx.tc.path);
         command
-            .args(ev.tc.clang_repl_args())
+            .args(ctx.tc.clang_repl_args())
             .env("LLVM_DISABLE_SYMBOLIZATION", "1")
-            .current_dir(ev.dir.path())
+            .current_dir(ctx.dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -185,7 +212,7 @@ impl ReplProcess {
 
         let mut child = command
             .spawn()
-            .with_context(|| format!("cannot start clang-repl ({})", ev.tc.path.display()))?;
+            .with_context(|| format!("cannot start clang-repl ({})", ctx.tc.path.display()))?;
         #[cfg(windows)]
         let job = match proc::windows::Job::attach(&child) {
             Ok(job) => job,
@@ -215,7 +242,7 @@ impl ReplProcess {
 
         // Load headers, runtime helpers, slot table, `cs_sync`, and signal reset once.
         let init_cmd = include_directive(&prelude_path);
-        let init_timeout = ev.timeout.max(Duration::from_secs(15));
+        let init_timeout = ctx.timeout.max(Duration::from_secs(15));
         let init = repl.exec(&init_cmd, init_timeout);
         if !matches!(init.end, End::Done) {
             bail!("clang-repl failed while loading prelude: {:?}", init.end);
@@ -352,6 +379,7 @@ struct Func {
     name: String,
     symbol: String,
     proto: String,
+    session_file_index: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -367,13 +395,7 @@ struct JournalEntry {
 struct TrackedItem {
     id: usize,
     item: FileItem,
-}
-
-enum Wrapper {
-    Print,
-    Lvalue,
-    Scalar,
-    Array(usize),
+    session_file_index: Option<usize>,
 }
 
 enum Body<'a> {
@@ -386,7 +408,7 @@ enum Body<'a> {
     },
     Vars(&'a [VarDecl]),
     Stmt(&'a str),
-    Expr(&'a str, Wrapper),
+    Expr(&'a str, ExprWrapper),
 }
 
 struct Assembled {
@@ -462,16 +484,16 @@ impl Resident {
     /// journal under the new standard. Returns `true` when existing state
     /// survived; returns `false` (after resetting) if the new standard rejected
     /// a retained step.
-    pub fn restart_for_std(&mut self, ev: &Evaluator) -> bool {
+    pub fn restart_for_std(&mut self, ctx: &EvalContext) -> bool {
         self.repl = None;
         if self.journal.is_empty() {
             return true;
         }
-        let Ok(mut repl) = ReplProcess::spawn(ev) else {
+        let Ok(mut repl) = ReplProcess::spawn(ctx) else {
             self.reset();
             return false;
         };
-        if !self.replay_into(&mut repl, &self.journal, ev.timeout) {
+        if !self.replay_into(&mut repl, &self.journal, ctx.timeout) {
             self.reset();
             return false;
         }
@@ -542,11 +564,37 @@ impl Resident {
         Ok((remove, replaces_type))
     }
 
-    fn timer_end(&self) -> String {
+    fn timer_end(&self) -> &'static str {
         if self.timed {
-            "    cs_time_once_stop();\n    printf(\"%s%llu\\n\", CS_M_TIME, (unsigned long long)cs_time_once_elapsed_ns);\n".to_string()
+            codegen::TIME_ONCE_END
         } else {
-            String::new()
+            ""
+        }
+    }
+
+    fn bind_referenced_vars(
+        &self,
+        src: &mut String,
+        bindings: &mut Vec<(String, String)>,
+        expanded_body: &str,
+        bind_all_vars: bool,
+    ) {
+        let referenced: std::collections::HashSet<String> = if bind_all_vars {
+            std::collections::HashSet::new()
+        } else {
+            lex::identifiers(expanded_body).into_iter().collect()
+        };
+        for var in &self.vars {
+            if !bind_all_vars && !referenced.contains(&var.decl.name) {
+                continue;
+            }
+            let pointer = format!("cs_p{}", var.slot);
+            src.push_str(&format!(
+                "    {} = cs_slot[{}];\n",
+                var.decl.pointer_decl(&pointer, var.dim),
+                var.slot,
+            ));
+            bindings.push((pointer, var.decl.name.clone()));
         }
     }
 
@@ -584,14 +632,6 @@ impl Resident {
                 }
                 Some(combined)
             }
-        };
-        let referenced: std::collections::HashSet<String> = if bind_all_vars {
-            std::collections::HashSet::new()
-        } else {
-            expanded_body_text
-                .as_deref()
-                .map(|text| lex::identifiers(text).into_iter().collect())
-                .unwrap_or_default()
         };
 
         for item in &delta.items {
@@ -641,20 +681,8 @@ impl Resident {
         ));
         src.push_str("    CS_MARK(CS_M_NEW);\n");
 
-        let needs_vars = !matches!(body, Body::Empty);
-        if needs_vars {
-            for var in &self.vars {
-                if !bind_all_vars && !referenced.contains(&var.decl.name) {
-                    continue;
-                }
-                let pointer = format!("cs_p{}", var.slot);
-                src.push_str(&format!(
-                    "    {} = cs_slot[{}];\n",
-                    var.decl.pointer_decl(&pointer, var.dim),
-                    var.slot,
-                ));
-                bindings.push((pointer, var.decl.name.clone()));
-            }
+        if let Some(expanded) = expanded_body_text.as_deref() {
+            self.bind_referenced_vars(&mut src, &mut bindings, expanded, bind_all_vars);
         }
 
         let mut wrapped = false;
@@ -678,26 +706,21 @@ impl Resident {
                 new_line_count = expanded.lines().count().max(1);
                 src.push_str(expanded);
                 src.push('\n');
-                src.push_str(&self.timer_end());
+                src.push_str(self.timer_end());
             }
             Body::Expr(_, wrapper) => {
                 let expanded = expanded_body_text.as_deref().unwrap_or("");
-                let open = match wrapper {
-                    Wrapper::Print => "CS_PRINT".to_string(),
-                    Wrapper::Lvalue => "CS_PRINT_LVALUE".to_string(),
-                    Wrapper::Scalar => "CS_PRINT_SCALAR".to_string(),
-                    Wrapper::Array(depth) => format!("CS_PRINT_ARRAY{depth}"),
-                };
+                let (open, close) = codegen::expr_wrapper_parts(*wrapper);
                 if self.timed {
                     src.push_str("    cs_time_once_begin();\n");
                 }
-                src.push_str(&format!("    {open}((\n"));
+                src.push_str(open);
                 new_start_line = line_of(&src);
                 new_line_count = expanded.lines().count().max(1);
                 src.push_str(expanded);
-                src.push_str("\n    ));\n");
-                src.push_str(&self.timer_end());
-                wrapped = true;
+                src.push_str(close);
+                src.push_str(self.timer_end());
+                wrapped = !matches!(wrapper, ExprWrapper::Silent);
             }
             Body::Vars(vars) => {
                 new_start_line = line_of(&src);
@@ -736,7 +759,7 @@ impl Resident {
                     }
                 }
                 new_line_count = (line_of(&src) - new_start_line).max(1);
-                src.push_str(&self.timer_end());
+                src.push_str(self.timer_end());
             }
         }
         src.push_str("    CS_MARK(CS_M_DONE);\n");
@@ -753,11 +776,28 @@ impl Resident {
         }
     }
 
-    fn ensure_repl(&mut self, ev: &Evaluator) -> Result<&mut ReplProcess> {
+    fn ensure_repl(&mut self, ctx: &EvalContext) -> Result<&mut ReplProcess> {
         if self.repl.is_none() {
-            self.repl = Some(ReplProcess::spawn(ev)?);
+            self.repl = Some(ReplProcess::spawn(ctx)?);
         }
         Ok(self.repl.as_mut().expect("repl was just created"))
+    }
+
+    fn exec_synced(&mut self, ctx: &EvalContext, cmd: &str) -> Result<SyncedRun> {
+        let timeout = ctx.timeout;
+        let repl = self.ensure_repl(ctx)?;
+        let sync_id_used = repl.next_sync;
+        let started = Instant::now();
+        let result = repl.exec(cmd, timeout);
+        let duration = started.elapsed();
+        let sync_marker = format!("{M_SYNC}{sync_id_used}");
+        Ok(SyncedRun {
+            out_str: strip_sync_tail(&result.out, sync_marker.as_bytes()),
+            err_str: strip_sync_tail(&result.err, sync_marker.as_bytes()),
+            truncated: result.truncated,
+            end: result.end,
+            duration,
+        })
     }
 
     fn replay_into(
@@ -788,13 +828,13 @@ impl Resident {
     }
 
     /// Restart `clang-repl` and silently replay every journaled step.
-    fn recover(&mut self, ev: &Evaluator) {
+    fn recover(&mut self, ctx: &EvalContext) {
         self.repl = None;
-        let Ok(mut repl) = ReplProcess::spawn(ev) else {
+        let Ok(mut repl) = ReplProcess::spawn(ctx) else {
             self.reset();
             return;
         };
-        if !self.replay_into(&mut repl, &self.journal, ev.timeout) {
+        if !self.replay_into(&mut repl, &self.journal, ctx.timeout) {
             self.reset();
             return;
         }
@@ -803,7 +843,7 @@ impl Resident {
 
     /// Refresh incremental aggregate printers after new `struct`/`union`/`typedef`
     /// items are committed.
-    fn refresh_aggregate_printers(&mut self, ev: &Evaluator) -> Result<()> {
+    fn refresh_aggregate_printers(&mut self, ctx: &EvalContext) -> Result<()> {
         let mut type_source = String::new();
         for tracked in &self.items {
             if tracked.item.kind == ItemKind::Type {
@@ -817,11 +857,11 @@ impl Resident {
         if printers.is_empty() {
             return Ok(());
         }
-        let path = ev.dir.path().join(format!("agg_{gen_id}.h"));
+        let path = ctx.dir.path().join(format!("agg_{gen_id}.h"));
         std::fs::write(&path, printers).context("cannot write aggregate printers")?;
         let cmd = include_directive(&path);
-        let timeout = ev.timeout;
-        let res = self.ensure_repl(ev)?.exec(&cmd, timeout);
+        let timeout = ctx.timeout;
+        let res = self.ensure_repl(ctx)?.exec(&cmd, timeout);
         if matches!(res.end, End::Done) && !String::from_utf8_lossy(&res.err).contains("error:") {
             self.journal.retain(|entry| !entry.aggregate_printer);
             self.journal.push(JournalEntry {
@@ -835,11 +875,11 @@ impl Resident {
 
     fn remap_diagnostics(
         raw_err: &str,
-        ev: &Evaluator,
+        ctx: &EvalContext,
         source_path: &Path,
         assembled: &Assembled,
     ) -> String {
-        let cleaned = clean_clang_repl_diagnostics(raw_err, ev.dir.path(), source_path);
+        let cleaned = clean_clang_repl_diagnostics(raw_err, ctx.dir.path(), source_path);
         let path_str = source_path.display().to_string();
         let remapped = errmap::remap(
             &cleaned,
@@ -877,7 +917,13 @@ impl Resident {
     }
 
     /// Execute one assembled step inside `clang-repl`.
-    fn step(&mut self, ev: &Evaluator, delta: &Delta, body: &Body, slot: Slot) -> Result<Attempt> {
+    fn step(
+        &mut self,
+        ctx: &EvalContext,
+        delta: &Delta,
+        body: &Body,
+        slot: Slot,
+    ) -> Result<Attempt> {
         if proc::interrupted() {
             return Ok(Err(i18n::text("program-interrupted")));
         }
@@ -900,10 +946,10 @@ impl Resident {
                 .cloned()
                 .collect();
             self.repl = None;
-            let mut fresh = ReplProcess::spawn(ev)?;
-            if !self.replay_into(&mut fresh, &filtered, ev.timeout) {
+            let mut fresh = ReplProcess::spawn(ctx)?;
+            if !self.replay_into(&mut fresh, &filtered, ctx.timeout) {
                 self.journal = backup;
-                self.recover(ev);
+                self.recover(ctx);
                 return Ok(Err(i18n::text_with(
                     "resident-runner-error",
                     &[(
@@ -921,11 +967,11 @@ impl Resident {
         let number = self.next_step;
         self.next_step += 1;
         let assembled = self.assemble(number, delta, body);
-        let source_path = ev.dir.path().join(format!("step_{number}.c"));
+        let source_path = ctx.dir.path().join(format!("step_{number}.c"));
         if let Err(error) = std::fs::write(&source_path, &assembled.src) {
             if let Some((backup, _)) = saved_journal {
                 self.journal = backup;
-                self.recover(ev);
+                self.recover(ctx);
             }
             return Ok(Err(i18n::text_with(
                 "temp-source-write-error",
@@ -934,101 +980,67 @@ impl Resident {
         }
 
         let cmd = include_directive(&source_path);
-        let started = Instant::now();
-        let timeout = ev.timeout;
-        let sync_id_used = self.ensure_repl(ev)?.next_sync;
-        let result = self.ensure_repl(ev)?.exec(&cmd, timeout);
-        let duration = started.elapsed();
-
-        let sync_marker = format!("{M_SYNC}{sync_id_used}");
-        let out_str = strip_sync_tail(&result.out, sync_marker.as_bytes());
-        let err_str = strip_sync_tail(&result.err, sync_marker.as_bytes());
+        let run = self.exec_synced(ctx, &cmd)?;
 
         // Distinguish compile failure (constructor never emitted M_NEW) from
         // runtime execution (M_NEW seen before exit/completion/truncation).
-        let executed = out_str.contains(M_NEW) || err_str.contains(M_NEW);
-        if matches!(result.end, End::Done) && !executed {
+        let executed = run.out_str.contains(M_NEW) || run.err_str.contains(M_NEW);
+        if matches!(run.end, End::Done) && !executed {
             if let Some((backup, _)) = saved_journal {
                 self.journal = backup;
-                self.recover(ev);
+                self.recover(ctx);
             } else if !assembled.macro_rollback.is_empty() {
-                let rollback_path = ev.dir.path().join(format!("rollback_{number}.h"));
+                let rollback_path = ctx.dir.path().join(format!("rollback_{number}.h"));
                 if std::fs::write(&rollback_path, &assembled.macro_rollback).is_ok() {
                     let rollback_cmd = include_directive(&rollback_path);
-                    let _ = self.ensure_repl(ev)?.exec(&rollback_cmd, timeout);
+                    let _ = self.ensure_repl(ctx)?.exec(&rollback_cmd, ctx.timeout);
                 } else {
-                    self.recover(ev);
+                    self.recover(ctx);
                 }
             }
-            let diag = Self::remap_diagnostics(&err_str, ev, &source_path, &assembled);
+            let diag = Self::remap_diagnostics(&run.err_str, ctx, &source_path, &assembled);
             return Ok(Err(errmap::drop_stale_warnings(&diag)));
         }
 
-        let (raw_warnings, runtime_err_slice) = match err_str.find(M_NEW) {
-            Some(pos) => (&err_str[..pos], &err_str[pos..]),
-            None => (err_str.as_str(), ""),
+        let (raw_warnings, runtime_err_slice) = match run.err_str.find(M_NEW) {
+            Some(pos) => (&run.err_str[..pos], &run.err_str[pos..]),
+            None => (run.err_str.as_str(), ""),
         };
         let warnings = if raw_warnings.trim().is_empty() {
             String::new()
         } else {
             errmap::only_new(&Self::remap_diagnostics(
                 raw_warnings,
-                ev,
+                ctx,
                 &source_path,
                 &assembled,
             ))
         };
 
-        let out_parts = split_new(&out_str, true);
+        let out_parts = split_new(&run.out_str, true);
         let err_parts = split_new(runtime_err_slice, false);
         let (output, dims) = take_dims(&out_parts.output);
         let timed_duration = out_parts.time_ns.map(Duration::from_nanos);
 
-        let abnormal = match &result.end {
-            End::Interrupted => Some(i18n::text("program-interrupted")),
-            End::Timeout => Some(i18n::text_with(
-                "program-killed",
-                &[("seconds", ev.timeout.as_secs().to_string())],
-            )),
-            End::Exited(status) => status
-                .as_ref()
-                .and_then(describe_abnormal)
-                .or_else(|| Some(i18n::text("program-exited-early"))),
-            End::Done if result.truncated => Some(i18n::text_with(
-                "program-output-truncated",
-                &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
-            )),
-            End::Done => None,
-        };
+        let abnormal = describe_end(&run.end, run.truncated, ctx.timeout);
         if abnormal.is_some() {
             if let Some((backup, _)) = saved_journal {
                 self.journal = backup;
             }
-            self.recover(ev);
+            self.recover(ctx);
         } else if let Some((_, filtered)) = saved_journal {
             self.journal = filtered;
         }
 
-        let outcome = Outcome {
-            slot,
-            output,
-            value: out_parts
-                .value
-                .filter(|_| abnormal.is_none() && slot == Slot::Expr),
-            errors: err_parts.output,
-            runtime_report: None,
-            streamed_output_needs_newline: false,
-            stdin_events: Vec::new(),
-            warnings,
-            abnormal,
-            rewritten: None,
-            scoped_rebind: false,
-            source_scoped_rebind: false,
-            file_replacement: None,
-            unprintable: false,
-            duration: timed_duration.unwrap_or(duration),
-            timed_duration,
-        };
+        let mut outcome = Outcome::new(slot, timed_duration.unwrap_or(run.duration));
+        outcome.output = output;
+        outcome.value = out_parts
+            .value
+            .filter(|_| abnormal.is_none() && slot == Slot::Expr);
+        outcome.errors = err_parts.output;
+        outcome.warnings = warnings;
+        outcome.abnormal = abnormal;
+        outcome.timed_duration = timed_duration;
         Ok(Ok(StepRun {
             outcome,
             path: source_path,
@@ -1036,7 +1048,14 @@ impl Resident {
         }))
     }
 
-    fn commit(&mut self, ev: &Evaluator, delta: Delta, run: &StepRun, journal: bool) -> Result<()> {
+    fn commit(
+        &mut self,
+        ctx: &EvalContext,
+        delta: Delta,
+        run: &StepRun,
+        session_file_index: Option<usize>,
+        journal: bool,
+    ) -> Result<()> {
         self.items
             .retain(|entry| !delta.remove_item_ids.contains(&entry.id));
         let mut added_type = delta.replaces_type;
@@ -1051,7 +1070,11 @@ impl Resident {
             if pure_items {
                 entry_item_ids.push(id);
             }
-            self.items.push(TrackedItem { id, item });
+            self.items.push(TrackedItem {
+                id,
+                item,
+                session_file_index,
+            });
         }
         for (func, symbol) in delta.funcs {
             self.funcs.retain(|f| f.name != func.name);
@@ -1059,6 +1082,7 @@ impl Resident {
                 name: func.name,
                 symbol,
                 proto: func.proto,
+                session_file_index,
             });
         }
         for (offset, decl) in delta.vars.into_iter().enumerate() {
@@ -1081,7 +1105,7 @@ impl Resident {
             });
         }
         if added_type {
-            self.refresh_aggregate_printers(ev)?;
+            self.refresh_aggregate_printers(ctx)?;
         }
         Ok(())
     }
@@ -1116,7 +1140,7 @@ impl Resident {
     /// state. Nothing is committed and nothing is replayed.
     pub fn probe(
         &mut self,
-        ev: &Evaluator,
+        ctx: &EvalContext,
         session: &Session,
         input: &str,
         probe: &codegen::Probe,
@@ -1131,23 +1155,23 @@ impl Resident {
             input,
             after: &after,
         };
-        match self.attempt(ev, &body, Slot::Expr)? {
+        match self.attempt(ctx, &body, Slot::Expr)? {
             Ok(run) => Ok(Eval::Done(Box::new(run.outcome))),
             Err(diagnostics) => Ok(Eval::CompileError(diagnostics)),
         }
     }
 
     /// `%time`: an ordinary evaluation whose newest input is timed in-process.
-    pub fn time(&mut self, ev: &Evaluator, session: &Session, input: &str) -> Result<Eval> {
+    pub fn time(&mut self, ctx: &EvalContext, session: &Session, input: &str) -> Result<Eval> {
         self.timed = true;
-        let result = self.eval(ev, session, input);
+        let result = self.eval(ctx, session, input);
         self.timed = false;
         result
     }
 
     /// `%timeit`: define the benchmark function once in `clang-repl`, then
     /// invoke it repeatedly with growing loop counts without recompiling.
-    pub fn timeit(&mut self, ev: &Evaluator, _session: &Session, input: &str) -> Result<Eval> {
+    pub fn timeit(&mut self, ctx: &EvalContext, _session: &Session, input: &str) -> Result<Eval> {
         if let Some(message) = Self::forbidden(input) {
             return Ok(Eval::CompileError(message));
         }
@@ -1166,27 +1190,11 @@ impl Resident {
             let fn_name = format!("cs_timeit_{number}");
             let check_fn = format!("cs_timeit_check_{number}");
             let expanded = bindings::expand_user_macros(&text, &macro_refs);
-            let referenced: std::collections::HashSet<String> = if bind_all_vars {
-                std::collections::HashSet::new()
-            } else {
-                lex::identifiers(&expanded).into_iter().collect()
-            };
             let (before, after) = codegen::timeit_parts(&expanded, "_cs_arg_loops");
             let mut src = format!("void {fn_name}(uint64_t _cs_arg_loops)\n{{\n");
             src.push_str("    CS_MARK(CS_M_NEW);\n");
             let mut bindings = Vec::new();
-            for var in &self.vars {
-                if !bind_all_vars && !referenced.contains(&var.decl.name) {
-                    continue;
-                }
-                let pointer = format!("cs_p{}", var.slot);
-                src.push_str(&format!(
-                    "    {} = cs_slot[{}];\n",
-                    var.decl.pointer_decl(&pointer, var.dim),
-                    var.slot,
-                ));
-                bindings.push((pointer, var.decl.name.clone()));
-            }
+            self.bind_referenced_vars(&mut src, &mut bindings, &expanded, bind_all_vars);
             src.push_str(&before);
             let new_start_line = line_of(&src);
             let new_line_count = expanded.lines().count().max(1);
@@ -1205,7 +1213,7 @@ impl Resident {
                 bindings,
                 macro_rollback: String::new(),
             };
-            let source_path = ev.dir.path().join(format!("timeit_{number}.c"));
+            let source_path = ctx.dir.path().join(format!("timeit_{number}.c"));
             if let Err(error) = std::fs::write(&source_path, &assembled.src) {
                 return Ok(Eval::CompileError(i18n::text_with(
                     "temp-source-write-error",
@@ -1213,19 +1221,14 @@ impl Resident {
                 )));
             }
             let cmd = include_directive(&source_path);
-            let timeout = ev.timeout;
-            let sync_id_used = self.ensure_repl(ev)?.next_sync;
-            let res = self.ensure_repl(ev)?.exec(&cmd, timeout);
-            let sync_marker = format!("{M_SYNC}{sync_id_used}");
-            let out_str = strip_sync_tail(&res.out, sync_marker.as_bytes());
-            let err_str = strip_sync_tail(&res.err, sync_marker.as_bytes());
-            if !matches!(res.end, End::Done) {
-                self.recover(ev);
-                let message = match &res.end {
+            let run = self.exec_synced(ctx, &cmd)?;
+            if !matches!(run.end, End::Done) {
+                self.recover(ctx);
+                let message = match &run.end {
                     End::Interrupted => i18n::text("program-interrupted"),
                     End::Timeout => i18n::text_with(
                         "compiler-timeout",
-                        &[("seconds", ev.timeout.as_secs().to_string())],
+                        &[("seconds", ctx.timeout.as_secs().to_string())],
                     ),
                     End::Exited(status) => status
                         .as_ref()
@@ -1235,14 +1238,14 @@ impl Resident {
                 };
                 return Ok(Eval::CompileError(message));
             }
-            if out_str.contains(M_NEW) || err_str.contains(M_NEW) {
-                let raw_warnings = err_str.split(M_NEW).next().unwrap_or("");
+            if run.out_str.contains(M_NEW) || run.err_str.contains(M_NEW) {
+                let raw_warnings = run.err_str.split(M_NEW).next().unwrap_or("");
                 let warnings = if raw_warnings.trim().is_empty() {
                     String::new()
                 } else {
                     errmap::only_new(&Self::remap_diagnostics(
                         raw_warnings,
-                        ev,
+                        ctx,
                         &source_path,
                         &assembled,
                     ))
@@ -1254,64 +1257,30 @@ impl Resident {
                 repaired = true;
                 continue;
             }
-            let diag = Self::remap_diagnostics(&err_str, ev, &source_path, &assembled);
+            let diag = Self::remap_diagnostics(&run.err_str, ctx, &source_path, &assembled);
             return Ok(Eval::CompileError(errmap::drop_stale_warnings(&diag)));
         };
 
-        ev.timeit_report(|count| {
+        super::timeit_report(ctx.timeout, |count| {
             let cmd = format!("{fn_name}({count}ULL);");
-            let started = Instant::now();
-            let timeout = ev.timeout;
-            let sync_id_used = self.ensure_repl(ev)?.next_sync;
-            let result = self.ensure_repl(ev)?.exec(&cmd, timeout);
-            let duration = started.elapsed();
-
-            let sync_marker = format!("{M_SYNC}{sync_id_used}");
-            let out_str = strip_sync_tail(&result.out, sync_marker.as_bytes());
-            let err_str = strip_sync_tail(&result.err, sync_marker.as_bytes());
-            let out_parts = split_new(&out_str, true);
-            let err_parts = split_new(&err_str, false);
-            let abnormal = match &result.end {
-                End::Interrupted => Some(i18n::text("program-interrupted")),
-                End::Timeout => Some(i18n::text_with(
-                    "program-killed",
-                    &[("seconds", ev.timeout.as_secs().to_string())],
-                )),
-                End::Exited(status) => status
-                    .as_ref()
-                    .and_then(describe_abnormal)
-                    .or_else(|| Some(i18n::text("program-exited-early"))),
-                End::Done if result.truncated => Some(i18n::text_with(
-                    "program-output-truncated",
-                    &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
-                )),
-                End::Done => None,
-            };
+            let run = self.exec_synced(ctx, &cmd)?;
+            let out_parts = split_new(&run.out_str, true);
+            let err_parts = split_new(&run.err_str, false);
+            let abnormal = describe_end(&run.end, run.truncated, ctx.timeout);
             if abnormal.is_some() {
-                self.recover(ev);
+                self.recover(ctx);
             }
-            Ok(Outcome {
-                slot: Slot::Expr,
-                output: out_parts.output,
-                value: out_parts.value.filter(|_| abnormal.is_none()),
-                errors: err_parts.output,
-                runtime_report: None,
-                streamed_output_needs_newline: false,
-                stdin_events: Vec::new(),
-                warnings: warnings.clone(),
-                abnormal,
-                rewritten: None,
-                scoped_rebind: false,
-                source_scoped_rebind: false,
-                file_replacement: None,
-                unprintable: false,
-                duration,
-                timed_duration: None,
-            })
+            let mut outcome = Outcome::new(Slot::Expr, run.duration);
+            outcome.output = out_parts.output;
+            outcome.value = out_parts.value.filter(|_| abnormal.is_none());
+            outcome.errors = err_parts.output;
+            outcome.warnings = warnings.clone();
+            outcome.abnormal = abnormal;
+            Ok(outcome)
         })
     }
 
-    pub fn eval(&mut self, ev: &Evaluator, session: &Session, input: &str) -> Result<Eval> {
+    pub fn eval(&mut self, ctx: &EvalContext, session: &Session, input: &str) -> Result<Eval> {
         let trimmed = input.trim();
         if let Some(message) = Self::forbidden(trimmed) {
             return Ok(Eval::CompileError(message));
@@ -1332,7 +1301,7 @@ impl Resident {
                         .iter()
                         .all(|v| self.vars.iter().any(|old| old.decl.name == v.declspec));
                 if !expression {
-                    return match self.eval_plan(ev, trimmed, plan)? {
+                    return match self.eval_plan(ctx, session, trimmed, plan)? {
                         Ok(outcome) => Ok(Eval::Done(Box::new(outcome))),
                         Err(diagnostics) => Ok(Eval::CompileError(diagnostics)),
                     };
@@ -1340,7 +1309,7 @@ impl Resident {
             }
             Analysis::Statement => {}
         }
-        match self.eval_text(ev, session, trimmed)? {
+        match self.eval_text(ctx, session, trimmed)? {
             Ok(outcome) => Ok(Eval::Done(Box::new(outcome))),
             Err(diagnostics) => Ok(Eval::CompileError(diagnostics)),
         }
@@ -1348,7 +1317,8 @@ impl Resident {
 
     fn eval_plan(
         &mut self,
-        ev: &Evaluator,
+        ctx: &EvalContext,
+        session: &Session,
         input: &str,
         plan: Plan,
     ) -> Result<std::result::Result<Outcome, String>> {
@@ -1378,6 +1348,40 @@ impl Resident {
             .iter()
             .map(|f| (f.clone(), format!("cs_fn_{}_{number}", f.name)))
             .collect();
+        let slot = if plan.vars.is_empty() {
+            Slot::FileScope
+        } else {
+            Slot::Stmt
+        };
+
+        // Keep `Session.file_items` synchronized when a file-scope definition
+        // replaces an earlier type, macro, or function so `%src` never emits
+        // duplicate definitions.
+        let (file_replacement, session_file_index) = if slot == Slot::FileScope {
+            let mut replaced_indices: Vec<usize> = self
+                .items
+                .iter()
+                .filter(|t| remove_item_ids.contains(&t.id))
+                .filter_map(|t| t.session_file_index)
+                .chain(funcs.iter().filter_map(|(f, _)| {
+                    self.funcs
+                        .iter()
+                        .find(|old| old.name == f.name)
+                        .and_then(|old| old.session_file_index)
+                }))
+                .filter(|&idx| idx < session.file_items().len())
+                .collect();
+            replaced_indices.sort_unstable();
+            replaced_indices.dedup();
+            match replaced_indices.as_slice() {
+                [idx] => (Some(*idx), Some(*idx)),
+                [] => (None, Some(session.file_items().len())),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         let delta = Delta {
             remove_item_ids,
             replaces_type,
@@ -1391,19 +1395,15 @@ impl Resident {
         } else {
             Body::Vars(&plan.vars)
         };
-        let slot = if plan.vars.is_empty() {
-            Slot::FileScope
-        } else {
-            Slot::Stmt
-        };
-        let mut run = match self.step(ev, &delta, &body, slot)? {
+        let mut run = match self.step(ctx, &delta, &body, slot)? {
             Ok(run) => run,
             Err(diagnostics) => return Ok(Err(diagnostics)),
         };
         if run.outcome.abnormal.is_none() {
             self.next_slot += plan.vars.len();
-            self.commit(ev, delta, &run, true)?;
+            self.commit(ctx, delta, &run, session_file_index, true)?;
             run.outcome.source_scoped_rebind = source_scoped_rebind;
+            run.outcome.file_replacement = file_replacement;
             if plan.rewritten {
                 run.outcome.rewritten = Some(format!("{input};"));
             }
@@ -1412,56 +1412,73 @@ impl Resident {
     }
 
     /// Run `body` against the current state, committing nothing.
-    fn attempt(&mut self, ev: &Evaluator, body: &Body, slot: Slot) -> Result<Attempt> {
+    fn attempt(&mut self, ctx: &EvalContext, body: &Body, slot: Slot) -> Result<Attempt> {
         let delta = self.empty_delta();
-        self.step(ev, &delta, body, slot)
+        self.step(ctx, &delta, body, slot)
     }
 
     fn eval_expression(
         &mut self,
-        ev: &Evaluator,
+        ctx: &EvalContext,
         session: &Session,
         input: &str,
     ) -> Result<Attempt> {
         let impure = session.must_replay(input);
         let mut wrappers = Vec::new();
         if impure && lex::may_be_array_lvalue(input) {
-            wrappers.push(Wrapper::Lvalue);
+            wrappers.push(ExprWrapper::Lvalue);
         }
-        wrappers.push(Wrapper::Print);
+        wrappers.push(ExprWrapper::Print);
         let mut failure = String::new();
         for wrapper in wrappers {
-            match self.attempt(ev, &Body::Expr(input, wrapper), Slot::Expr)? {
+            match self.attempt(ctx, &Body::Expr(input, wrapper), Slot::Expr)? {
                 Ok(mut run) => {
-                    // A bare address may be a decayed array. Only a pure
-                    // expression can safely run again to find out.
-                    let addressed = run
-                        .outcome
-                        .value
-                        .as_deref()
-                        .is_some_and(|value| value.starts_with("0x"));
-                    if !impure && addressed {
-                        for depth in 1..=codegen::MAX_ARRAY_DEPTH {
-                            let Ok(candidate) = self.attempt(
-                                ev,
-                                &Body::Expr(input, Wrapper::Array(depth)),
+                    if !impure && run.outcome.abnormal.is_none() {
+                        if session.is_explicit_utf8_array_expr(input)
+                            && let Ok(mut candidate) = self.attempt(
+                                ctx,
+                                &Body::Expr(input, ExprWrapper::Utf8Array),
                                 Slot::Expr,
                             )?
-                            else {
-                                break;
-                            };
-                            let Some(value) = candidate
+                            && let Some(rendered) = candidate
                                 .outcome
                                 .value
-                                .clone()
-                                .filter(|value| value.starts_with('{'))
-                            else {
-                                break;
-                            };
-                            let unprintable = value.contains(codegen::UNPRINTABLE);
-                            run = candidate;
-                            if !unprintable {
-                                break;
+                                .as_deref()
+                                .and_then(super::render_utf8_payload)
+                        {
+                            candidate.outcome.value = Some(rendered);
+                            return Ok(Ok(candidate));
+                        }
+                        // A bare address may be a decayed array. Only a pure
+                        // expression can safely run again to find out.
+                        let addressed = run
+                            .outcome
+                            .value
+                            .as_deref()
+                            .is_some_and(|value| value.starts_with("0x"));
+                        if addressed {
+                            for depth in 1..=codegen::MAX_ARRAY_DEPTH {
+                                let Ok(candidate) = self.attempt(
+                                    ctx,
+                                    &Body::Expr(input, ExprWrapper::Array(depth)),
+                                    Slot::Expr,
+                                )?
+                                else {
+                                    break;
+                                };
+                                let Some(value) = candidate
+                                    .outcome
+                                    .value
+                                    .clone()
+                                    .filter(|value| value.starts_with('{'))
+                                else {
+                                    break;
+                                };
+                                let unprintable = value.contains(codegen::UNPRINTABLE);
+                                run = candidate;
+                                if !unprintable {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1471,7 +1488,7 @@ impl Resident {
             }
         }
         // GNU `typeof` rejects bit-fields; a numeric-only wrapper still works.
-        if let Ok(run) = self.attempt(ev, &Body::Expr(input, Wrapper::Scalar), Slot::Expr)? {
+        if let Ok(run) = self.attempt(ctx, &Body::Expr(input, ExprWrapper::Scalar), Slot::Expr)? {
             return Ok(Ok(run));
         }
         Ok(Err(failure))
@@ -1479,25 +1496,35 @@ impl Resident {
 
     fn eval_once(
         &mut self,
-        ev: &Evaluator,
+        ctx: &EvalContext,
         session: &Session,
         input: &str,
     ) -> Result<std::result::Result<Outcome, String>> {
         let mut reported = String::new();
-        if super::should_try_expr(input) {
-            match self.eval_expression(ev, session, input)? {
+        let try_expr = super::should_try_expr(input);
+        if try_expr {
+            match self.eval_expression(ctx, session, input)? {
                 Ok(run) => return Ok(Ok(self.finish(session, input, run))),
                 Err(diagnostics) => reported = diagnostics,
             }
         }
-        match self.attempt(ev, &Body::Stmt(input), Slot::Stmt)? {
-            Ok(run) => Ok(Ok(self.finish(session, input, run))),
-            Err(diagnostics) => Ok(Err(if diagnostics.is_empty() {
-                reported
-            } else {
-                diagnostics
-            })),
+        let stmt_diag = match self.attempt(ctx, &Body::Stmt(input), Slot::Stmt)? {
+            Ok(run) => return Ok(Ok(self.finish(session, input, run))),
+            Err(diagnostics) => diagnostics,
+        };
+        if try_expr
+            && let Ok(mut run) =
+                self.attempt(ctx, &Body::Expr(input, ExprWrapper::Silent), Slot::Expr)?
+        {
+            run.outcome.value = None;
+            run.outcome.unprintable = true;
+            return Ok(Ok(self.finish(session, input, run)));
         }
+        Ok(Err(if stmt_diag.is_empty() {
+            reported
+        } else {
+            stmt_diag
+        }))
     }
 
     /// Statements always change state; an expression only when it might.
@@ -1516,18 +1543,17 @@ impl Resident {
 
     fn eval_text(
         &mut self,
-        ev: &Evaluator,
+        ctx: &EvalContext,
         session: &Session,
         input: &str,
     ) -> Result<std::result::Result<Outcome, String>> {
-        let first = match self.eval_once(ev, session, input)? {
+        let first = match self.eval_once(ctx, session, input)? {
             Ok(outcome) => return Ok(Ok(outcome)),
             Err(diagnostics) => diagnostics,
         };
-        let repairable = !input.ends_with(';') && !input.trim_start().starts_with('#');
-        if repairable {
+        if super::is_repairable_missing_semicolon(input) {
             let patched = format!("{input};");
-            if let Ok(mut outcome) = self.eval_once(ev, session, &patched)? {
+            if let Ok(mut outcome) = self.eval_once(ctx, session, &patched)? {
                 outcome.rewritten = Some(patched);
                 return Ok(Ok(outcome));
             }

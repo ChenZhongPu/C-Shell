@@ -3379,6 +3379,85 @@ fn resident_review_fixes_cover_macro_comments_rollback_and_type_safety() {
     assert_eq!(stdout, "1\n", "{stdout}\n{stderr}");
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn resident_matches_replay_on_main_unprintable_utf8_time_and_file_replacement() {
+    if !clang_repl_available() {
+        return;
+    }
+
+    // 1. Defining `main` gets the same friendly guidance as replay mode.
+    let main_out = resident_evals(15, &["int main(void) { return 0; }", "1 + 1"]);
+    assert!(!main_out.status.success());
+    let stderr = String::from_utf8_lossy(&main_out.stderr);
+    let stdout = String::from_utf8_lossy(&main_out.stdout).replace("\r\n", "\n");
+    assert!(
+        stderr.contains("c-shell already provides main()"),
+        "missing main() guidance in resident mode:\n{stderr}"
+    );
+    assert_eq!(stdout, "2\n");
+
+    // 2. `%time` with resident-allowed output does not emit replay warnings,
+    //    unprintable expressions explain why there is no value, and explicit
+    //    UTF-8 literals render with their code units.
+    let parity = resident_evals(
+        15,
+        &[
+            "%time fprintf(stderr, \"timed-ok\\n\");",
+            "((struct { int x; }){ 1 })",
+            "u8\"A好\"",
+        ],
+    );
+    assert!(
+        parity.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parity.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&parity.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&parity.stderr);
+    assert!(stderr.contains("timed-ok"), "{stderr}");
+    assert!(stderr.contains("Wall time:"), "{stderr}");
+    assert!(
+        !stderr.contains("external side-effect call detected"),
+        "resident %time emitted replay-only external side-effect warning:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("value category has no printer"),
+        "resident mode missed unprintable value guidance:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("u8\"A好\"\ncode units: {0x41, 0xe5, 0xa5, 0xbd, 0x00}"),
+        "resident mode did not render explicit UTF-8 array payload:\n{stdout}"
+    );
+
+    // 3. Replacing unused types, functions, and macros keeps `%src` free of
+    //    duplicate definitions.
+    let replaced = resident_evals(
+        15,
+        &[
+            "struct Swap { int a; };",
+            "struct Swap { int a; int b; };",
+            "int f(int n) { return n + 1; }",
+            "int f(int n) { return n + 2; }",
+            "#define K 1",
+            "#define K 2",
+            "%src",
+        ],
+    );
+    assert!(
+        replaced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replaced.stderr)
+    );
+    let src = String::from_utf8_lossy(&replaced.stdout).replace("\r\n", "\n");
+    assert_eq!(src.matches("struct Swap").count(), 1, "{src}");
+    assert!(src.contains("int b;"), "{src}");
+    assert_eq!(src.matches("int f(").count(), 1, "{src}");
+    assert!(src.contains("n + 2"), "{src}");
+    assert_eq!(src.matches("#define K").count(), 1, "{src}");
+    assert!(src.contains("#define K 2"), "{src}");
+}
+
 #[cfg(windows)]
 #[test]
 fn resident_closes_dlls_before_removing_the_session_directory() {

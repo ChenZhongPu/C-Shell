@@ -102,8 +102,20 @@ fn strip_c_comments(text: &str) -> String {
     out
 }
 
-fn parse_user_macros(directives: &[&str]) -> HashMap<String, UserMacro> {
-    let mut table = HashMap::new();
+enum MacroDirective {
+    Undef(String),
+    Define {
+        name: String,
+        /// `None` = object-like; `Some(Ok(params))` = supported function-like;
+        /// `Some(Err(()))` = variadic or malformed parameter list (opaque).
+        params: Option<std::result::Result<Vec<String>, ()>>,
+        /// Replacement text with C comments stripped and trimmed.
+        body: String,
+    },
+}
+
+fn parse_macro_directives(directives: &[&str]) -> Vec<MacroDirective> {
+    let mut parsed = Vec::new();
     for directive in directives {
         for line in logical_lines(directive) {
             let trimmed = line.trim_start();
@@ -125,7 +137,7 @@ fn parse_user_macros(directives: &[&str]) -> HashMap<String, UserMacro> {
                     .next()
                     .unwrap_or("");
                 if !name.is_empty() {
-                    table.remove(name);
+                    parsed.push(MacroDirective::Undef(name.to_string()));
                 }
                 continue;
             }
@@ -148,12 +160,17 @@ fn parse_user_macros(directives: &[&str]) -> HashMap<String, UserMacro> {
                 .iter()
                 .position(|&b| !is_ident_continue(b))
                 .unwrap_or(bytes.len());
-            let name = &rest[..name_end];
+            let name = rest[..name_end].to_string();
             let tail = &rest[name_end..];
             // Function-like macros require `(` immediately after the name
             // with no intervening whitespace.
             let (params, raw_body) = if let Some(after_open) = tail.strip_prefix('(') {
                 let Some(close) = after_open.find(')') else {
+                    parsed.push(MacroDirective::Define {
+                        name,
+                        params: Some(Err(())),
+                        body: String::new(),
+                    });
                     continue;
                 };
                 let raw_params = after_open[..close].trim();
@@ -173,24 +190,44 @@ fn parse_user_macros(directives: &[&str]) -> HashMap<String, UserMacro> {
                         params.push(p.to_string());
                     }
                 }
-                if !supported {
-                    table.remove(name);
-                    continue;
-                }
-                (Some(params), after_open[close + 1..].trim())
+                let param_list = if supported { Ok(params) } else { Err(()) };
+                (Some(param_list), after_open[close + 1..].trim())
             } else if tail.is_empty() || tail.as_bytes()[0].is_ascii_whitespace() {
                 (None, tail.trim())
             } else {
                 continue;
             };
             let body = strip_c_comments(raw_body).trim().to_string();
-            // Leave stringification (`#`) and token-pasting (`##`) to
-            // clang-repl's real preprocessor rather than approximating them.
-            if has_code_hash(&body) {
-                table.remove(name);
-                continue;
+            parsed.push(MacroDirective::Define { name, params, body });
+        }
+    }
+    parsed
+}
+
+fn parse_user_macros(directives: &[&str]) -> HashMap<String, UserMacro> {
+    let mut table = HashMap::new();
+    for directive in parse_macro_directives(directives) {
+        match directive {
+            MacroDirective::Undef(name) => {
+                table.remove(&name);
             }
-            table.insert(name.to_string(), UserMacro { params, body });
+            MacroDirective::Define { name, params, body } => {
+                let params = match params {
+                    None => None,
+                    Some(Ok(list)) => Some(list),
+                    Some(Err(())) => {
+                        table.remove(&name);
+                        continue;
+                    }
+                };
+                // Leave stringification (`#`) and token-pasting (`##`) to
+                // clang-repl's real preprocessor rather than approximating them.
+                if has_code_hash(&body) {
+                    table.remove(&name);
+                    continue;
+                }
+                table.insert(name, UserMacro { params, body });
+            }
         }
     }
     table
@@ -354,67 +391,17 @@ fn expand_with_table(
 /// variadic parameters that `expand_user_macros` leaves to `clang-repl`.
 pub(super) fn has_opaque_user_macros(directives: &[&str]) -> bool {
     let mut opaque = HashSet::new();
-    for directive in directives {
-        for line in logical_lines(directive) {
-            let trimmed = line.trim_start();
-            let Some(after_hash) = trimmed.strip_prefix('#') else {
-                continue;
-            };
-            let after_hash = after_hash.trim_start();
-            if let Some(rest) = after_hash.strip_prefix("undef") {
-                if rest
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| !b.is_ascii_whitespace())
-                {
-                    continue;
-                }
-                let name = rest
-                    .trim_start()
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or("");
-                if !name.is_empty() {
-                    opaque.remove(name);
-                }
-                continue;
+    for directive in parse_macro_directives(directives) {
+        match directive {
+            MacroDirective::Undef(name) => {
+                opaque.remove(&name);
             }
-            let Some(rest) = after_hash.strip_prefix("define") else {
-                continue;
-            };
-            if rest
-                .as_bytes()
-                .first()
-                .is_some_and(|b| !b.is_ascii_whitespace())
-            {
-                continue;
-            }
-            let rest = rest.trim_start();
-            let bytes = rest.as_bytes();
-            if !bytes.first().copied().is_some_and(is_ident_start) {
-                continue;
-            }
-            let name_end = bytes
-                .iter()
-                .position(|&b| !is_ident_continue(b))
-                .unwrap_or(bytes.len());
-            let name = &rest[..name_end];
-            let tail = &rest[name_end..];
-            let is_opaque = if let Some(after_open) = tail.strip_prefix('(') {
-                match after_open.find(')') {
-                    None => true,
-                    Some(close) => {
-                        after_open[..close].contains("...")
-                            || has_code_hash(&strip_c_comments(&after_open[close + 1..]))
-                    }
+            MacroDirective::Define { name, params, body } => {
+                if matches!(params, Some(Err(()))) || has_code_hash(&body) {
+                    opaque.insert(name);
+                } else {
+                    opaque.remove(&name);
                 }
-            } else {
-                has_code_hash(&strip_c_comments(tail))
-            };
-            if is_opaque {
-                opaque.insert(name.to_string());
-            } else {
-                opaque.remove(name);
             }
         }
     }

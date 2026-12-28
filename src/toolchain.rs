@@ -153,6 +153,17 @@ const RESIDENT_CANDIDATES: &[&str] = &["clang-repl.exe", "clang-repl"];
 #[cfg(not(windows))]
 const RESIDENT_CANDIDATES: &[&str] = &["clang-repl"];
 
+/// Warning flags shared by both replay compilation and `clang-repl` C mode.
+/// Beginners benefit from `-Wall -Wextra`, while `-Wno-unused` and
+/// `-Wno-unused-parameter` suppress noise from newly defined REPL items.
+const COMMON_WARNING_FLAGS: &[&str] = &[
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused",
+    "-Wno-unused-parameter",
+    "-fno-diagnostics-color",
+];
+
 fn family_of(banner: &str) -> Family {
     // Never trust the executable's name for compiler identity. Apple's Command
     // Line Tools may expose /usr/bin/gcc as an Apple Clang driver, while a
@@ -399,134 +410,22 @@ fn clang_repl_probe_run(path: &Path, args: &[String], body: &str) -> Option<Stri
 impl Toolchain {
     /// Resolve a compiler for replay mode: explicit choice, then `$CC`, then
     /// PATH (`ftlc`, `clang`, `gcc`).
+    #[cfg(test)]
     pub fn detect(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
-        Self::detect_replay(explicit, std)
+        Self::detect_for(explicit, std, false)
     }
 
     /// Resolve `clang-repl` for `--resident` mode. Never falls back to `gcc`,
     /// `clang`, `ftlc`, or any other compiler.
+    #[cfg(test)]
     pub fn detect_for_resident(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
-        let mut tried: Vec<String> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        let mut push_unique = |name: String| {
-            if !names.iter().any(|existing| existing == &name) {
-                names.push(name);
-            }
-        };
-        if let Some(e) = explicit {
-            push_unique(e.to_string());
-            #[cfg(windows)]
-            if !e.to_ascii_lowercase().ends_with(".exe") {
-                push_unique(format!("{e}.exe"));
-            }
-        } else {
-            for candidate in RESIDENT_CANDIDATES {
-                push_unique((*candidate).to_string());
-            }
-        }
-
-        #[cfg(windows)]
-        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-        #[cfg(not(windows))]
-        let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        for name in names {
-            let path = match which::which(&name) {
-                Ok(p) => p,
-                Err(e) => {
-                    if explicit.is_some() {
-                        tried.push(format!("{name} ({e})"));
-                    } else {
-                        tried.push(name);
-                    }
-                    continue;
-                }
-            };
-            #[cfg(windows)]
-            let seen_key = path.to_string_lossy().to_ascii_lowercase();
-            #[cfg(not(windows))]
-            let seen_key = path.clone();
-            if !seen_paths.insert(seen_key) {
-                continue;
-            }
-            if let Some(tc) = load_cached(&path, std, true)
-                && tc.family == Family::ClangRepl
-            {
-                return Ok(tc);
-            }
-            let version = match clang_repl_banner_of(&path) {
-                Ok(v) => v,
-                Err(e) => {
-                    tried.push(format!("{} ({e:#})", path.display()));
-                    continue;
-                }
-            };
-            let base_args = vec!["--Xcc=-xc".to_string()];
-            let Some(out) = clang_repl_probe_run(&path, &base_args, CLANG_REPL_VERSION_PROBE)
-            else {
-                tried.push(i18n::text_with(
-                    "compiler-resident-requires-clang-repl",
-                    &[("path", path.display().to_string())],
-                ));
-                continue;
-            };
-            let Some(default_std) = parse_std_probe(&out) else {
-                tried.push(i18n::text_with(
-                    "compiler-resident-requires-clang-repl",
-                    &[("path", path.display().to_string())],
-                ));
-                continue;
-            };
-            let mut tc = Toolchain {
-                path,
-                family: Family::ClangRepl,
-                version,
-                std: String::new(),
-                default_std: Some(default_std),
-                auto_std: false,
-            };
-            if let Some(s) = std {
-                let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={s}")];
-                if clang_repl_probe_run(&tc.path, &args, CLANG_REPL_VERSION_PROBE).is_some() {
-                    tc.std = s.to_string();
-                } else {
-                    tried.push(i18n::text_with(
-                        "compiler-standard-unsupported",
-                        &[
-                            ("path", tc.path.display().to_string()),
-                            ("standard", s.to_string()),
-                        ],
-                    ));
-                    continue;
-                }
-            }
-            if tc.std.is_empty() && !tc.clang_repl_value_printer_ok() {
-                for cand in ["c17", "c11"] {
-                    let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={cand}")];
-                    if clang_repl_probe_run(&tc.path, &args, CLANG_REPL_VERSION_PROBE).is_some() {
-                        tc.std = cand.to_string();
-                        tc.auto_std = true;
-                        break;
-                    }
-                }
-            }
-            if !tc.clang_repl_value_printer_ok() {
-                tried.push(i18n::text_with(
-                    "compiler-printer-unsupported",
-                    &[("path", tc.path.display().to_string())],
-                ));
-                continue;
-            }
-            store_cached(&tc, std, true);
-            return Ok(tc);
-        }
-
-        bail!(i18n::text_with(
-            "compiler-resident-not-found",
-            &[("tried", tried.join(", "))],
-        ))
+        Self::detect_for(explicit, std, true)
     }
 
-    fn detect_replay(explicit: Option<&str>, std: Option<&str>) -> Result<Self> {
+    /// Resolve a toolchain for either replay (`resident = false`) or resident
+    /// (`resident = true`) mode through one shared candidate/cache/standard
+    /// verification pipeline.
+    pub fn detect_for(explicit: Option<&str>, std: Option<&str>, resident: bool) -> Result<Self> {
         let mut tried: Vec<String> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut push_unique = |name: String| {
@@ -539,6 +438,10 @@ impl Toolchain {
             #[cfg(windows)]
             if !e.to_ascii_lowercase().ends_with(".exe") {
                 push_unique(format!("{e}.exe"));
+            }
+        } else if resident {
+            for candidate in RESIDENT_CANDIDATES {
+                push_unique((*candidate).to_string());
             }
         } else {
             if let Some(cc) = std::env::var("CC").ok().filter(|c| !c.trim().is_empty()) {
@@ -580,38 +483,19 @@ impl Toolchain {
             if !seen_paths.insert(seen_key) {
                 continue;
             }
-            if let Some(tc) = load_cached(&path, std, false) {
+            if let Some(tc) = load_cached(&path, std, resident)
+                && (!resident || tc.family == Family::ClangRepl)
+            {
                 return Ok(tc);
             }
-            let banner = match banner_of(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    tried.push(format!("{} ({e:#})", path.display()));
+
+            let mut tc = match Self::probe_candidate(path, resident) {
+                Ok(tc) => tc,
+                Err(reason) => {
+                    tried.push(reason);
                     continue;
                 }
             };
-            let family = family_of(&banner);
-            let mut tc = Toolchain {
-                path,
-                family,
-                version: banner,
-                std: String::new(),
-                default_std: None,
-                auto_std: false,
-            };
-            // One compile + run answers two questions at once: does this
-            // toolchain produce working executables, and what its default
-            // mode is.
-            match tc.probe_run(&[], VERSION_PROBE) {
-                Some(out) => tc.default_std = parse_std_probe(&out),
-                None => {
-                    tried.push(i18n::text_with(
-                        "compiler-cannot-build",
-                        &[("path", tc.path.display().to_string())],
-                    ));
-                    continue;
-                }
-            }
             if let Some(s) = std {
                 if tc.supports_std(s) {
                     tc.std = s.to_string();
@@ -648,10 +532,16 @@ impl Toolchain {
                 ));
                 continue;
             }
-            store_cached(&tc, std, false);
+            store_cached(&tc, std, resident);
             return Ok(tc);
         }
 
+        if resident {
+            bail!(i18n::text_with(
+                "compiler-resident-not-found",
+                &[("tried", tried.join(", "))],
+            ))
+        }
         let windows_note = if cfg!(windows) {
             format!("\n{}", i18n::text("compiler-windows-note"))
         } else {
@@ -659,8 +549,55 @@ impl Toolchain {
         };
         bail!(i18n::text_with(
             "compiler-not-found",
-            &[("tried", tried.join(", ")), ("windows-note", windows_note),],
+            &[("tried", tried.join(", ")), ("windows-note", windows_note)],
         ))
+    }
+
+    fn probe_candidate(path: PathBuf, resident: bool) -> std::result::Result<Self, String> {
+        if resident {
+            let version =
+                clang_repl_banner_of(&path).map_err(|e| format!("{} ({e:#})", path.display()))?;
+            let base_args = vec!["--Xcc=-xc".to_string()];
+            let default_std = clang_repl_probe_run(&path, &base_args, CLANG_REPL_VERSION_PROBE)
+                .and_then(|out| parse_std_probe(&out))
+                .ok_or_else(|| {
+                    i18n::text_with(
+                        "compiler-resident-requires-clang-repl",
+                        &[("path", path.display().to_string())],
+                    )
+                })?;
+            return Ok(Toolchain {
+                path,
+                family: Family::ClangRepl,
+                version,
+                std: String::new(),
+                default_std: Some(default_std),
+                auto_std: false,
+            });
+        }
+
+        let banner = banner_of(&path).map_err(|e| format!("{} ({e:#})", path.display()))?;
+        let family = family_of(&banner);
+        let mut tc = Toolchain {
+            path,
+            family,
+            version: banner,
+            std: String::new(),
+            default_std: None,
+            auto_std: false,
+        };
+        // One compile + run answers two questions at once: does this toolchain
+        // produce working executables, and what its default mode is.
+        match tc.probe_run(&[], VERSION_PROBE) {
+            Some(out) => tc.default_std = parse_std_probe(&out),
+            None => {
+                return Err(i18n::text_with(
+                    "compiler-cannot-build",
+                    &[("path", tc.path.display().to_string())],
+                ));
+            }
+        }
+        Ok(tc)
     }
 
     /// Driver arguments for spawning `clang-repl` in C mode with c-shell's
@@ -670,26 +607,10 @@ impl Toolchain {
         if !self.std.is_empty() {
             args.push(format!("--Xcc=-std={}", self.std));
         }
-        for flag in [
-            "-Wall",
-            "-Wextra",
-            "-Wno-unused",
-            "-Wno-unused-parameter",
-            "-fno-diagnostics-color",
-            "-Werror=vla",
-        ] {
+        for flag in COMMON_WARNING_FLAGS.iter().copied().chain(["-Werror=vla"]) {
             args.push(format!("--Xcc={flag}"));
         }
         args
-    }
-
-    fn clang_repl_value_printer_ok(&self) -> bool {
-        clang_repl_probe_run(
-            &self.path,
-            &self.clang_repl_args(),
-            CLANG_REPL_VALUE_PRINTER_PROBE,
-        )
-        .is_some_and(|out| out.contains("CS_PROBE_OK"))
     }
 
     /// Render the argv for compiling `src` to `exe`.
@@ -698,17 +619,7 @@ impl Toolchain {
         if !self.std.is_empty() {
             a.push(format!("-std={}", self.std));
         }
-        // Beginners benefit far more from seeing warnings than from a quiet
-        // prompt, so these are on by default.
-        a.push("-Wall".into());
-        a.push("-Wextra".into());
-        // ...except the -Wunused umbrella. At a REPL everything is unused
-        // the moment it is defined: a new function has no caller yet, and a
-        // deliberate `expr;` is an unused value by design.
-        a.push("-Wno-unused".into());
-        // Enabled by -Wextra and not part of the umbrella.
-        a.push("-Wno-unused-parameter".into());
-        a.push("-fno-diagnostics-color".into());
+        a.extend(COMMON_WARNING_FLAGS.iter().map(|flag| (*flag).to_string()));
         if self.family == Family::Ftlc {
             // FTLC caps diagnostics to 3 per warning kind by default. Without
             // this, earlier retained session warnings can hide a warning from
@@ -777,16 +688,28 @@ impl Toolchain {
     }
 
     fn supports_std(&self, std: &str) -> bool {
+        if self.family == Family::ClangRepl {
+            let args = vec!["--Xcc=-xc".to_string(), format!("--Xcc=-std={std}")];
+            return clang_repl_probe_run(&self.path, &args, CLANG_REPL_VERSION_PROBE).is_some();
+        }
         let flag = format!("-std={std}");
         self.probe(&[&flag], "int main(void){return 0;}")
     }
 
     /// Can the value-printing runtime compile under the currently chosen
-    /// mode and the exact driver flags `compile_args` will pass? Probing the
-    /// full argument vector rejects incompatible drivers or missing flags
-    /// (such as FTLC's `--all-warnings` or Unix `-lm`) at detection time
-    /// instead of on the user's first evaluation.
+    /// mode and the exact driver flags `compile_args`/`clang_repl_args` will
+    /// pass? Probing the full argument vector rejects incompatible drivers or
+    /// missing flags (such as FTLC's `--all-warnings` or Unix `-lm`) at
+    /// detection time instead of on the user's first evaluation.
     fn value_printer_ok(&self) -> bool {
+        if self.family == Family::ClangRepl {
+            return clang_repl_probe_run(
+                &self.path,
+                &self.clang_repl_args(),
+                CLANG_REPL_VALUE_PRINTER_PROBE,
+            )
+            .is_some_and(|out| out.contains("CS_PROBE_OK"));
+        }
         let dir = match tempfile::tempdir() {
             Ok(d) => d,
             Err(_) => return false,

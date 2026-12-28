@@ -1070,6 +1070,36 @@ __attribute__((constructor)) static void cs_resident_init(void) {{
     src
 }
 
+/// Expression-printing wrapper strategies shared by replay and resident codegen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExprWrapper {
+    Print,
+    Lvalue,
+    Scalar,
+    Array(usize),
+    Utf8Array,
+    Silent,
+}
+
+/// Opening and closing lines around an expression for `wrapper`, placing the
+/// user's expression on its own line so compiler diagnostics keep exact column
+/// numbers.
+pub(crate) fn expr_wrapper_parts(wrapper: ExprWrapper) -> (&'static str, &'static str) {
+    match wrapper {
+        ExprWrapper::Print => ("    CS_PRINT((\n", "\n    ));\n"),
+        ExprWrapper::Lvalue => ("    CS_PRINT_LVALUE((\n", "\n    ));\n"),
+        ExprWrapper::Scalar => ("    CS_PRINT_SCALAR((\n", "\n    ));\n"),
+        ExprWrapper::Array(1) => ("    CS_PRINT_ARRAY1((\n", "\n    ));\n"),
+        ExprWrapper::Array(2) => ("    CS_PRINT_ARRAY2((\n", "\n    ));\n"),
+        ExprWrapper::Array(_) => unreachable!("array depth exceeds MAX_ARRAY_DEPTH"),
+        ExprWrapper::Utf8Array => ("    CS_PRINT_UTF8_ARRAY((\n", "\n    ));\n"),
+        ExprWrapper::Silent => ("    (void)(\n", "\n    );\n"),
+    }
+}
+
+/// Footer emitted at the end of a `%time`-measured step/program in both modes.
+pub(crate) const TIME_ONCE_END: &str = "    cs_time_once_stop();\n    printf(\"%s%llu\\n\", CS_M_TIME, (unsigned long long)cs_time_once_elapsed_ns);\n";
+
 /// A non-mutating query that wraps an expression without committing it.
 #[derive(Clone, Debug)]
 pub(crate) enum Probe {
@@ -1235,7 +1265,6 @@ fn build_inner(session: &Session, input: &str, flavor: BuildFlavor, timed: bool)
         Slot::Expr => {
             // The input sits on a line of its own so a diagnostic inside it
             // lands on text the user actually typed, at the column they see.
-            new_start_line = src.line_count() + if type_probe { 3 } else { 2 };
             if type_probe || bits_uppercase.is_some() || unicode_probe.is_some() {
                 let probe = if type_probe {
                     Probe::Type
@@ -1263,27 +1292,31 @@ fn build_inner(session: &Session, input: &str, flavor: BuildFlavor, timed: bool)
                 new_start_line = src.line_count() + 1;
                 src.push_str(input);
                 src.push_str(&after);
-            } else if silent_expr {
-                src.push_str(&format!("    (void)(\n{input}\n    );\n"));
-            } else if utf8_array {
-                src.push_str(&format!("    CS_PRINT_UTF8_ARRAY((\n{input}\n    ));\n"));
-            } else if let Some(depth) = array_depth {
-                src.push_str(&format!("    CS_PRINT_ARRAY{depth}((\n{input}\n    ));\n"));
-            } else if matches!(flavor, BuildFlavor::LvalueExpr) {
-                src.push_str(&format!("    CS_PRINT_LVALUE((\n{input}\n    ));\n"));
-            } else if matches!(flavor, BuildFlavor::ScalarExpr) {
-                src.push_str(&format!("    CS_PRINT_SCALAR((\n{input}\n    ));\n"));
             } else {
-                src.push_str(&format!("    CS_PRINT((\n{input}\n    ));\n"));
+                let wrapper = if silent_expr {
+                    ExprWrapper::Silent
+                } else if utf8_array {
+                    ExprWrapper::Utf8Array
+                } else if let Some(depth) = array_depth {
+                    ExprWrapper::Array(depth)
+                } else if matches!(flavor, BuildFlavor::LvalueExpr) {
+                    ExprWrapper::Lvalue
+                } else if matches!(flavor, BuildFlavor::ScalarExpr) {
+                    ExprWrapper::Scalar
+                } else {
+                    ExprWrapper::Print
+                };
+                let (open, close) = expr_wrapper_parts(wrapper);
+                src.push_str(open);
+                new_start_line = src.line_count() + 1;
+                src.push_str(input);
+                src.push_str(close);
             }
         }
     }
 
     if timed {
-        src.push_str("    cs_time_once_stop();\n");
-        src.push_str(
-            "    printf(\"%s%llu\\n\", CS_M_TIME, (unsigned long long)cs_time_once_elapsed_ns);\n",
-        );
+        src.push_str(TIME_ONCE_END);
     }
     src.push_str("    CS_MARK(CS_M_DONE);\n");
     for _ in 0..session.scope_depth + usize::from(scoped_stmt) {

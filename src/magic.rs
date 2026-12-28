@@ -376,10 +376,10 @@ fn render_where(name: &str, ev: &Evaluator, ui: &Ui, style: Style) -> bool {
         );
     }
 
-    let mode = if ev.tc.std.is_empty() {
-        ev.tc.default_std.as_deref()
+    let mode = if ev.tc().std.is_empty() {
+        ev.tc().default_std.as_deref()
     } else {
-        Some(ev.tc.std.as_str())
+        Some(ev.tc().std.as_str())
     };
     if let Some(mode) = mode {
         if let Some(standard) = std_index::CStandard::from_mode(mode) {
@@ -471,8 +471,7 @@ pub fn handle(
         }
 
         "reset" => {
-            session.reset();
-            ev.reset_resident();
+            ev.reset(session);
             println!("{}", ui.dim(&ui.text("session-cleared")));
         }
 
@@ -622,7 +621,7 @@ pub fn handle(
                 let n = session.counter + 1;
                 session.counter = n;
                 session.remember_input(n, tail);
-                let warning = crate::warn_external_replay(tail, session, ui, style);
+                let warning = crate::warn_external_replay(tail, session, ev, ui, style);
                 match ev.time(session, tail)? {
                     Eval::CompileError(diag) => ok = fail(diag.trim_end().to_string()),
                     Eval::Done(o) => {
@@ -663,28 +662,14 @@ pub fn handle(
 
         "cc" => {
             if rest.is_empty() {
-                println!("{}", ev.tc.describe());
+                println!("{}", ev.tc().describe());
             } else {
-                let std = ev.tc.std.clone();
-                let std_opt = if std.is_empty() {
-                    None
-                } else {
-                    Some(std.as_str())
-                };
-                let detected = if ev.is_resident() {
-                    crate::toolchain::Toolchain::detect_for_resident(Some(rest[0]), std_opt)
-                } else {
-                    crate::toolchain::Toolchain::detect(Some(rest[0]), std_opt)
-                };
-                match detected {
-                    Ok(tc) => {
-                        if ev.is_resident() && ev.tc.path != tc.path {
-                            session.reset();
-                            ev.reset_resident();
+                match ev.switch_compiler(session, rest[0]) {
+                    Ok(session_reset) => {
+                        if session_reset {
                             style.diagnostic(&ui.dim(&ui.text("resident-compiler-reset")));
                         }
-                        ev.set_toolchain(tc);
-                        println!("{}", ev.tc.describe());
+                        println!("{}", ev.tc().describe());
                     }
                     Err(e) => ok = fail(format!("{e}")),
                 }
@@ -693,32 +678,17 @@ pub fn handle(
 
         "std" => {
             if rest.is_empty() {
-                println!("{}", ev.tc.describe());
+                println!("{}", ev.tc().describe());
             } else {
                 let want = rest[0].trim_start_matches("-std=");
-                // `%std default` hands control back to the compiler; the
-                // re-detection re-runs the _Generic viability check too.
-                let req = if want == "default" { None } else { Some(want) };
-                let path = ev.tc.path.display().to_string();
-                let detected = if ev.is_resident() {
-                    crate::toolchain::Toolchain::detect_for_resident(Some(&path), req)
-                } else {
-                    crate::toolchain::Toolchain::detect(Some(&path), req)
-                };
-                match detected {
-                    Ok(new) if req.is_none() || new.std == want => {
-                        let std_changed = ev.tc.std != new.std;
-                        ev.set_toolchain(new);
-                        if ev.is_resident() && std_changed && !ev.restart_resident_for_std() {
-                            session.reset();
+                match ev.switch_standard(session, want) {
+                    Ok(session_reset) => {
+                        if session_reset {
                             style.diagnostic(&ui.dim(&ui.text("resident-std-reset")));
                         }
-                        println!("{}", ev.tc.describe());
+                        println!("{}", ev.tc().describe());
                     }
-                    _ => {
-                        ok =
-                            fail(ui.text_with("std-unsupported", &[("standard", want.to_string())]))
-                    }
+                    Err(message) => ok = fail(message),
                 }
             }
         }

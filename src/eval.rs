@@ -66,6 +66,29 @@ pub struct Outcome {
     pub timed_duration: Option<Duration>,
 }
 
+impl Outcome {
+    pub(crate) fn new(slot: Slot, duration: Duration) -> Self {
+        Self {
+            slot,
+            output: String::new(),
+            value: None,
+            errors: String::new(),
+            runtime_report: None,
+            streamed_output_needs_newline: false,
+            stdin_events: Vec::new(),
+            warnings: String::new(),
+            abnormal: None,
+            rewritten: None,
+            scoped_rebind: false,
+            source_scoped_rebind: false,
+            file_replacement: None,
+            unprintable: false,
+            duration,
+            timed_duration: None,
+        }
+    }
+}
+
 pub enum Eval {
     Done(Box<Outcome>),
     /// Nothing compiled; the text is already remapped to input-relative lines.
@@ -87,6 +110,14 @@ enum ExprPlan {
     Array(usize),
     Utf8,
     Silent,
+}
+
+#[derive(Clone, Copy)]
+struct ExprCall<'a> {
+    session: &'a Session,
+    input: &'a str,
+    timed: bool,
+    cacheable: bool,
 }
 
 #[derive(Default)]
@@ -125,46 +156,68 @@ impl UnicodeEncoding {
     }
 }
 
-pub struct Evaluator {
+/// Shared toolchain, scratch workspace, and deadline passed to both backends
+/// without creating a circular borrow back through [`Evaluator`].
+pub(crate) struct EvalContext {
+    pub(crate) tc: crate::toolchain::Toolchain,
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) timeout: Duration,
+}
+
+impl EvalContext {
+    fn src_path(&self) -> PathBuf {
+        self.dir.path().join("input.c")
+    }
+
+    fn exe_path(&self) -> PathBuf {
+        self.dir
+            .path()
+            .join(format!("input{}", std::env::consts::EXE_SUFFIX))
+    }
+}
+
+#[derive(Default)]
+struct ReplayBackend {
     #[cfg(test)]
-    compile_count: std::cell::Cell<usize>,
-    pub tc: crate::toolchain::Toolchain,
-    pub timeout: Duration,
+    compile_count: usize,
     stream_output: bool,
     allow_program_stdin: bool,
     runtime_checks: Option<Checks>,
     check_cache: std::collections::HashMap<Request, std::result::Result<Checks, String>>,
-    expr_plans: std::cell::RefCell<ExprPlans>,
-    /// Incremental `clang-repl` backend, when `--resident` is active.
+    expr_plans: ExprPlans,
+}
+
+enum Backend {
+    Replay(ReplayBackend),
     #[cfg(any(unix, windows))]
-    resident: Option<std::cell::RefCell<resident::Resident>>,
-    // Drop `clang-repl` before deleting its temporary step directory.
-    dir: tempfile::TempDir,
+    Resident(resident::Resident),
+}
+
+pub struct Evaluator {
+    // Drop the active backend (including any live `clang-repl` process) before
+    // deleting its temporary step directory in `ctx`.
+    backend: Backend,
+    ctx: EvalContext,
 }
 
 impl Evaluator {
     pub fn new(tc: crate::toolchain::Toolchain, timeout: Duration) -> Result<Self> {
         let dir = tempfile::tempdir().context(i18n::text("temp-dir-error"))?;
         Ok(Evaluator {
-            #[cfg(test)]
-            compile_count: std::cell::Cell::new(0),
-            tc,
-            dir,
-            timeout,
-            stream_output: false,
-            allow_program_stdin: false,
-            runtime_checks: None,
-            check_cache: std::collections::HashMap::new(),
-            expr_plans: std::cell::RefCell::new(ExprPlans::default()),
-            #[cfg(any(unix, windows))]
-            resident: None,
+            backend: Backend::Replay(ReplayBackend::default()),
+            ctx: EvalContext { tc, dir, timeout },
         })
     }
 
-    /// Keep session state in a long-lived runner instead of replaying it.
+    pub fn tc(&self) -> &crate::toolchain::Toolchain {
+        &self.ctx.tc
+    }
+
+    /// Keep session state in a long-lived `clang-repl` process instead of
+    /// replaying it on every input.
     #[cfg(any(unix, windows))]
     pub fn enable_resident(&mut self) -> Result<()> {
-        self.resident = Some(std::cell::RefCell::new(resident::Resident::new()?));
+        self.backend = Backend::Resident(resident::Resident::new()?);
         Ok(())
     }
 
@@ -176,7 +229,7 @@ impl Evaluator {
     pub fn is_resident(&self) -> bool {
         #[cfg(any(unix, windows))]
         {
-            self.resident.is_some()
+            matches!(self.backend, Backend::Resident(_))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -184,55 +237,95 @@ impl Evaluator {
         }
     }
 
-    /// Forget resident state (the `clang-repl` process is restarted lazily).
-    pub fn reset_resident(&mut self) {
+    /// Reset both the accumulated session view and any live resident process.
+    pub fn reset(&mut self, session: &mut Session) {
+        session.reset();
         #[cfg(any(unix, windows))]
-        if let Some(resident) = &mut self.resident {
-            resident.get_mut().reset();
+        if let Backend::Resident(resident) = &mut self.backend {
+            resident.reset();
         }
-    }
-
-    /// Restart `clang-repl` under an updated language standard and replay the
-    /// committed journal. Returns `false` if the journal could not be replayed
-    /// and resident state had to be cleared.
-    pub fn restart_resident_for_std(&mut self) -> bool {
-        #[cfg(any(unix, windows))]
-        if let Some(resident) = self.resident.take() {
-            let mut inner = resident.into_inner();
-            let kept = inner.restart_for_std(self);
-            self.resident = Some(std::cell::RefCell::new(inner));
-            return kept;
-        }
-        true
-    }
-
-    fn src_path(&self) -> PathBuf {
-        self.dir.path().join("input.c")
-    }
-
-    fn exe_path(&self) -> PathBuf {
-        self.dir
-            .path()
-            .join(format!("input{}", std::env::consts::EXE_SUFFIX))
     }
 
     /// Stream only the newest input's program output as it is produced. Batch
     /// mode leaves this off so transcript ordering remains deterministic.
     pub fn set_stream_output(&mut self, enabled: bool) {
-        self.stream_output = enabled;
+        if let Backend::Replay(replay) = &mut self.backend {
+            replay.stream_output = enabled;
+        }
     }
 
     /// Whether the newest input may request real stdin. Disabled when stdin is
     /// itself carrying piped C source; enabled for a TTY and `-e`.
     pub fn set_program_stdin(&mut self, enabled: bool) {
-        self.allow_program_stdin = enabled;
+        if let Backend::Replay(replay) = &mut self.backend {
+            replay.allow_program_stdin = enabled;
+        }
     }
 
-    /// Swap in a different compiler, re-probing what it supports.
-    pub fn set_toolchain(&mut self, tc: crate::toolchain::Toolchain) {
-        self.tc = tc;
-        self.check_cache.clear();
-        self.expr_plans.get_mut().entries.clear();
+    /// Swap in a different compiler, invalidating compiler-dependent caches.
+    fn set_toolchain(&mut self, tc: crate::toolchain::Toolchain) {
+        self.ctx.tc = tc;
+        if let Backend::Replay(replay) = &mut self.backend {
+            replay.check_cache.clear();
+            replay.expr_plans.entries.clear();
+        }
+    }
+
+    /// Switch the active compiler/driver (`%cc <name>`). Returns `true` when
+    /// resident session state had to be cleared because the `clang-repl` path
+    /// changed.
+    pub fn switch_compiler(&mut self, session: &mut Session, name: &str) -> Result<bool> {
+        let std = self.ctx.tc.std.clone();
+        let std_opt = (!std.is_empty()).then_some(std.as_str());
+        let tc = crate::toolchain::Toolchain::detect_for(Some(name), std_opt, self.is_resident())?;
+        let path_changed = self.ctx.tc.path != tc.path;
+        let mut reset = false;
+        #[cfg(any(unix, windows))]
+        if let Backend::Resident(resident) = &mut self.backend
+            && path_changed
+        {
+            session.reset();
+            resident.reset();
+            reset = true;
+        }
+        let _ = (session, path_changed);
+        self.set_toolchain(tc);
+        Ok(reset)
+    }
+
+    /// Switch the C standard (`%std <std>`). Returns `Ok(true)` when resident
+    /// state could not be replayed under the new standard and had to be reset.
+    pub fn switch_standard(
+        &mut self,
+        session: &mut Session,
+        want: &str,
+    ) -> std::result::Result<bool, String> {
+        // `%std default` hands control back to the compiler; re-detection
+        // re-runs the `_Generic` viability check too.
+        let req = if want == "default" { None } else { Some(want) };
+        let path = self.ctx.tc.path.display().to_string();
+        let detected =
+            crate::toolchain::Toolchain::detect_for(Some(&path), req, self.is_resident());
+        match detected {
+            Ok(new) if req.is_none() || new.std == want => {
+                let std_changed = self.ctx.tc.std != new.std;
+                self.set_toolchain(new);
+                #[cfg(any(unix, windows))]
+                if let Backend::Resident(resident) = &mut self.backend
+                    && std_changed
+                    && !resident.restart_for_std(&self.ctx)
+                {
+                    session.reset();
+                    return Ok(true);
+                }
+                let _ = (session, std_changed);
+                Ok(false)
+            }
+            _ => Err(i18n::text_with(
+                "std-unsupported",
+                &[("standard", want.to_string())],
+            )),
+        }
     }
 
     /// Check one input in a temporary instrumented evaluator. Neither valid
@@ -240,116 +333,72 @@ impl Evaluator {
     /// unchanged. Only the requested backend is probed, with session-local
     /// results invalidated by `%cc` and `%std`.
     pub fn check(&mut self, session: &Session, input: &str, request: Request) -> Result<Eval> {
-        if self.is_resident() {
+        let Backend::Replay(replay) = &mut self.backend else {
             return Ok(Eval::CompileError(i18n::text("check-resident-unavailable")));
-        }
-        let checks = self
+        };
+        let checks = replay
             .check_cache
             .entry(request)
-            .or_insert_with(|| Checks::detect(&self.tc, request, self.timeout))
+            .or_insert_with(|| Checks::detect(&self.ctx.tc, request, self.ctx.timeout))
             .clone();
         let checks = match checks {
             Ok(checks) => checks,
             Err(message) => return Ok(Eval::CompileError(message)),
         };
-        let mut checked = Self::new(self.tc.clone(), self.timeout)?;
-        checked.runtime_checks = Some(checks);
-        checked.stream_output = self.stream_output;
-        checked.allow_program_stdin = self.allow_program_stdin;
+        let mut checked = Self::new(self.ctx.tc.clone(), self.ctx.timeout)?;
+        if let Backend::Replay(checked_replay) = &mut checked.backend {
+            checked_replay.runtime_checks = Some(checks);
+            checked_replay.stream_output = replay.stream_output;
+            checked_replay.allow_program_stdin = replay.allow_program_stdin;
+        }
         checked.eval(session, input)
-    }
-
-    /// Compile `text`. Either way the compiler's raw diagnostics come back —
-    /// on success they are the warnings, which a beginner needs to see.
-    ///
-    /// The compiler runs under the same deadline as user programs: a hung
-    /// compiler (pathological macro expansion, compiler bug) must not freeze
-    /// the REPL any more than a hung program may.
-    fn compile_text(&self, text: &str) -> std::result::Result<(PathBuf, String), String> {
-        if proc::interrupted() {
-            return Err(i18n::text("program-interrupted"));
-        }
-        #[cfg(test)]
-        self.compile_count.set(self.compile_count.get() + 1);
-        let src = self.src_path();
-        let exe = self.exe_path();
-        if let Err(e) = std::fs::write(&src, text) {
-            return Err(i18n::text_with(
-                "temp-source-write-error",
-                &[("error", e.to_string())],
-            ));
-        }
-        let args = match self.runtime_checks {
-            Some(checks) => checks.compile_args(&self.tc, &src, &exe),
-            None => self.tc.compile_args(&src, &exe),
-        };
-        let mut cmd = Command::new(&self.tc.path);
-        cmd.current_dir(self.dir.path());
-        cmd.args(&args);
-        let cap = match proc::run_captured(&mut cmd, self.timeout, false) {
-            Ok(c) => c,
-            Err(e) => {
-                return Err(i18n::text_with(
-                    "compiler-run-error",
-                    &[("error", e.to_string())],
-                ));
-            }
-        };
-        let mut d = String::from_utf8_lossy(&cap.stderr).into_owned();
-        d.push_str(&String::from_utf8_lossy(&cap.stdout));
-        if cap.stdout_truncated || cap.stderr_truncated {
-            d.push('\n');
-            d.push_str(&i18n::text_with(
-                "compiler-output-truncated",
-                &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
-            ));
-            d.push('\n');
-        }
-        if cap.interrupted {
-            return Err(i18n::text("program-interrupted"));
-        }
-        match cap.status {
-            Some(st) if st.success() => Ok((exe, d)),
-            Some(_) => Err(d),
-            None => Err(i18n::text_with(
-                "compiler-timeout",
-                &[("seconds", self.timeout.as_secs().to_string())],
-            )),
-        }
     }
 
     /// Query an expression's type through the generated `_Generic` table.
     /// The controlling expression is not evaluated, and the result is never
     /// committed to the replay journal.
-    pub fn type_of(&self, session: &Session, input: &str) -> Result<Eval> {
+    pub fn type_of(&mut self, session: &Session, input: &str) -> Result<Eval> {
         self.probe_eval(session, input, codegen::Probe::Type)
     }
 
     /// Run a non-mutating probe: against the live resident state when there is
     /// one, otherwise by replaying the session in a fresh program.
-    fn probe_eval(&self, session: &Session, input: &str, probe: codegen::Probe) -> Result<Eval> {
-        #[cfg(any(unix, windows))]
-        if let Some(resident) = &self.resident {
-            return resident.borrow_mut().probe(self, session, input, &probe);
-        }
-        let prog = match &probe {
-            codegen::Probe::Type => codegen::build_type_probe(session, input),
-            codegen::Probe::Bits(uppercase) => {
-                codegen::build_bits_probe(session, input, *uppercase)
+    fn probe_eval(
+        &mut self,
+        session: &Session,
+        input: &str,
+        probe: codegen::Probe,
+    ) -> Result<Eval> {
+        match &mut self.backend {
+            #[cfg(any(unix, windows))]
+            Backend::Resident(resident) => resident.probe(&self.ctx, session, input, &probe),
+            Backend::Replay(replay) => {
+                let prog = match &probe {
+                    codegen::Probe::Type => codegen::build_type_probe(session, input),
+                    codegen::Probe::Bits(uppercase) => {
+                        codegen::build_bits_probe(session, input, *uppercase)
+                    }
+                    codegen::Probe::Unicode {
+                        expected_width,
+                        limit,
+                        exact,
+                    } => codegen::build_unicode_probe(
+                        session,
+                        input,
+                        *expected_width,
+                        *limit,
+                        *exact,
+                    ),
+                };
+                replay.run_probe(&self.ctx, session, prog)
             }
-            codegen::Probe::Unicode {
-                expected_width,
-                limit,
-                exact,
-            } => codegen::build_unicode_probe(session, input, *expected_width, *limit, *exact),
-        };
-        self.run_probe(session, prog)
+        }
     }
 
     /// Inspect a scalar expression's object representation without retaining
     /// it in the replay journal. The generated `_Generic` dispatch evaluates
     /// the expression once, as the selected helper's function argument.
-    pub fn bits_of(&self, session: &Session, input: &str, uppercase: bool) -> Result<Eval> {
+    pub fn bits_of(&mut self, session: &Session, input: &str, uppercase: bool) -> Result<Eval> {
         let mut result = self.probe_eval(session, input, codegen::Probe::Bits(uppercase))?;
         if i18n::current().is_chinese()
             && let Eval::Done(outcome) = &mut result
@@ -364,7 +413,7 @@ impl Evaluator {
     /// `_Generic` and `sizeof` inspect the expression without evaluating it;
     /// the selected helper receives the pointer exactly once.
     pub fn unicode_of(
-        &self,
+        &mut self,
         session: &Session,
         input: &str,
         encoding: UnicodeEncoding,
@@ -391,10 +440,153 @@ impl Evaluator {
         Ok(result)
     }
 
-    fn run_probe(&self, session: &Session, prog: codegen::Program) -> Result<Eval> {
-        let src = self.src_path().display().to_string();
+    pub fn eval(&mut self, session: &Session, input: &str) -> Result<Eval> {
+        if defines_main(input) {
+            return Ok(Eval::CompileError(i18n::text("main-already-provided")));
+        }
+        match &mut self.backend {
+            #[cfg(any(unix, windows))]
+            Backend::Resident(resident) => resident.eval(&self.ctx, session, input),
+            Backend::Replay(replay) => replay.eval_inner(&self.ctx, session, input, false),
+        }
+    }
+
+    /// Evaluate once while timing only the newest C input inside the generated
+    /// process. Compiler work, process startup and retained-session replay are
+    /// deliberately outside the measured interval.
+    pub fn time(&mut self, session: &Session, input: &str) -> Result<Eval> {
+        if defines_main(input) {
+            return Ok(Eval::CompileError(i18n::text("main-already-provided")));
+        }
+        match &mut self.backend {
+            #[cfg(any(unix, windows))]
+            Backend::Resident(resident) => resident.time(&self.ctx, session, input),
+            Backend::Replay(replay) => replay.eval_inner(&self.ctx, session, input, true),
+        }
+    }
+
+    /// Benchmark an expression or statement without committing it to the session.
+    pub fn timeit(&mut self, session: &Session, input: &str) -> Result<Eval> {
+        match &mut self.backend {
+            #[cfg(any(unix, windows))]
+            Backend::Resident(resident) => resident.timeit(&self.ctx, session, input),
+            Backend::Replay(replay) => replay.timeit(&self.ctx, session, input),
+        }
+    }
+
+    #[cfg(test)]
+    fn compile_count(&self) -> usize {
+        match &self.backend {
+            Backend::Replay(replay) => replay.compile_count,
+            #[cfg(any(unix, windows))]
+            Backend::Resident(_) => 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn reset_compile_count(&mut self) {
+        if let Backend::Replay(replay) = &mut self.backend {
+            replay.compile_count = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn compile_text(&mut self, text: &str) -> std::result::Result<(PathBuf, String), String> {
+        match &mut self.backend {
+            Backend::Replay(replay) => replay.compile_text(&self.ctx, text),
+            #[cfg(any(unix, windows))]
+            Backend::Resident(_) => Err("compile_text is replay-only".to_string()),
+        }
+    }
+}
+
+fn defines_main(input: &str) -> bool {
+    lex::function_definition(input)
+        .map(|(name, _)| name == "main")
+        .unwrap_or(false)
+}
+
+/// True when a failed C input is eligible for automatic trailing-`;` repair.
+pub(crate) fn is_repairable_missing_semicolon(input: &str) -> bool {
+    let trimmed = input.trim_end();
+    !trimmed.ends_with(';') && !trimmed.trim_start().starts_with('#')
+}
+
+impl ReplayBackend {
+    /// Compile `text`. Either way the compiler's raw diagnostics come back —
+    /// on success they are the warnings, which a beginner needs to see.
+    ///
+    /// The compiler runs under the same deadline as user programs: a hung
+    /// compiler (pathological macro expansion, compiler bug) must not freeze
+    /// the REPL any more than a hung program may.
+    fn compile_text(
+        &mut self,
+        ctx: &EvalContext,
+        text: &str,
+    ) -> std::result::Result<(PathBuf, String), String> {
+        if proc::interrupted() {
+            return Err(i18n::text("program-interrupted"));
+        }
+        #[cfg(test)]
+        {
+            self.compile_count += 1;
+        }
+        let src = ctx.src_path();
+        let exe = ctx.exe_path();
+        if let Err(e) = std::fs::write(&src, text) {
+            return Err(i18n::text_with(
+                "temp-source-write-error",
+                &[("error", e.to_string())],
+            ));
+        }
+        let args = match self.runtime_checks {
+            Some(checks) => checks.compile_args(&ctx.tc, &src, &exe),
+            None => ctx.tc.compile_args(&src, &exe),
+        };
+        let mut cmd = Command::new(&ctx.tc.path);
+        cmd.current_dir(ctx.dir.path());
+        cmd.args(&args);
+        let cap = match proc::run_captured(&mut cmd, ctx.timeout, false) {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(i18n::text_with(
+                    "compiler-run-error",
+                    &[("error", e.to_string())],
+                ));
+            }
+        };
+        let mut d = String::from_utf8_lossy(&cap.stderr).into_owned();
+        d.push_str(&String::from_utf8_lossy(&cap.stdout));
+        if cap.stdout_truncated || cap.stderr_truncated {
+            d.push('\n');
+            d.push_str(&i18n::text_with(
+                "compiler-output-truncated",
+                &[("mib", (proc::MAX_CAPTURE_BYTES / (1024 * 1024)).to_string())],
+            ));
+            d.push('\n');
+        }
+        if cap.interrupted {
+            return Err(i18n::text("program-interrupted"));
+        }
+        match cap.status {
+            Some(st) if st.success() => Ok((exe, d)),
+            Some(_) => Err(d),
+            None => Err(i18n::text_with(
+                "compiler-timeout",
+                &[("seconds", ctx.timeout.as_secs().to_string())],
+            )),
+        }
+    }
+
+    fn run_probe(
+        &mut self,
+        ctx: &EvalContext,
+        session: &Session,
+        prog: codegen::Program,
+    ) -> Result<Eval> {
+        let src = ctx.src_path().display().to_string();
         let (start, count) = (prog.new_start_line, prog.new_line_count);
-        match self.compile_text(&prog.src) {
+        match self.compile_text(ctx, &prog.src) {
             Ok((exe, warns)) => {
                 let warnings = errmap::only_new(&errmap::remap(
                     &warns,
@@ -406,6 +598,7 @@ impl Evaluator {
                     prog.wrapped,
                 ));
                 Ok(Eval::Done(Box::new(self.run(
+                    ctx,
                     &exe,
                     Slot::Expr,
                     warnings,
@@ -427,34 +620,14 @@ impl Evaluator {
         }
     }
 
-    pub fn eval(&self, session: &Session, input: &str) -> Result<Eval> {
-        #[cfg(any(unix, windows))]
-        if let Some(resident) = &self.resident {
-            return resident.borrow_mut().eval(self, session, input);
-        }
-        self.eval_inner(session, input, false)
-    }
-
-    /// Evaluate once while timing only the newest C input inside the generated
-    /// process. Compiler work, process startup and retained-session replay are
-    /// deliberately outside the measured interval.
-    pub fn time(&self, session: &Session, input: &str) -> Result<Eval> {
-        #[cfg(any(unix, windows))]
-        if let Some(resident) = &self.resident {
-            return resident.borrow_mut().time(self, session, input);
-        }
-        self.eval_inner(session, input, true)
-    }
-
-    fn eval_inner(&self, session: &Session, input: &str, timed: bool) -> Result<Eval> {
-        if lex::function_definition(input)
-            .map(|(name, _)| name == "main")
-            .unwrap_or(false)
-        {
-            return Ok(Eval::CompileError(i18n::text("main-already-provided")));
-        }
-
-        let diag = match self.attempt(session, input, timed)? {
+    fn eval_inner(
+        &mut self,
+        ctx: &EvalContext,
+        session: &Session,
+        input: &str,
+        timed: bool,
+    ) -> Result<Eval> {
+        let diag = match self.attempt(ctx, session, input, timed)? {
             Ok(o) => return Ok(Eval::Done(Box::new(o))),
             Err(d) => d,
         };
@@ -471,10 +644,9 @@ impl Evaluator {
         // without the retry the input fails in complete silence. Genuinely
         // complete blocks never reach here, because they compiled already.
         let t = input.trim_end();
-        let repairable = !t.ends_with(';') && !t.trim_start().starts_with('#');
-        if repairable {
+        if is_repairable_missing_semicolon(t) {
             let patched = format!("{t};");
-            if let Ok(mut o) = self.attempt(session, &patched, timed)? {
+            if let Ok(mut o) = self.attempt(ctx, session, &patched, timed)? {
                 o.rewritten = Some(patched);
                 return Ok(Eval::Done(Box::new(o)));
             }
@@ -487,7 +659,8 @@ impl Evaluator {
     /// sessions diverge from Clang. On a normal failure, candidate
     /// rebinding strategies are accepted only when the whole program compiles.
     fn attempt(
-        &self,
+        &mut self,
+        ctx: &EvalContext,
         session: &Session,
         input: &str,
         timed: bool,
@@ -500,26 +673,25 @@ impl Evaluator {
                 || lex::contains_code_identifier(item, "include_next")
         });
         let key = (input.to_string(), timed);
-        let cached = {
-            let mut plans = self.expr_plans.borrow_mut();
-            if plans.revision != session.revision() {
-                plans.entries.clear();
-                plans.revision = session.revision();
-            }
-            cacheable
-                .then(|| plans.entries.get(&key).copied())
-                .flatten()
-        };
+        if self.expr_plans.revision != session.revision() {
+            self.expr_plans.entries.clear();
+            self.expr_plans.revision = session.revision();
+        }
+        let cached = cacheable
+            .then(|| self.expr_plans.entries.get(&key).copied())
+            .flatten();
         if let Some(plan) = cached {
             let program = self.expression_program(session, input, timed, plan);
-            if let Ok(mut outcome) = self.try_program(program, Slot::Expr, session.stdin_tape())? {
+            if let Ok(mut outcome) =
+                self.try_program(ctx, program, Slot::Expr, session.stdin_tape())?
+            {
                 if matches!(plan, ExprPlan::Silent) {
                     outcome.unprintable = true;
                     outcome.value = None;
                 }
                 return Ok(Ok(outcome));
             }
-            self.expr_plans.borrow_mut().entries.remove(&key);
+            self.expr_plans.entries.remove(&key);
         }
         if looks_file_scope(input) {
             let normal = if timed {
@@ -527,10 +699,11 @@ impl Evaluator {
             } else {
                 codegen::build(session, input, Slot::FileScope)
             };
-            let reported = match self.try_program(normal, Slot::FileScope, session.stdin_tape())? {
-                Ok(o) => return Ok(Ok(o)),
-                Err(diag) => diag,
-            };
+            let reported =
+                match self.try_program(ctx, normal, Slot::FileScope, session.stdin_tape())? {
+                    Ok(o) => return Ok(Ok(o)),
+                    Err(diag) => diag,
+                };
 
             // Syntax/type errors must not trigger O(session size) retries.
             // Only diagnostics in the compiler's redeclaration family enter
@@ -554,7 +727,9 @@ impl Evaluator {
                 } else {
                     codegen::build_file_replacement(session, input, index)
                 };
-                if let Ok(mut o) = self.try_program(prog, Slot::FileScope, session.stdin_tape())? {
+                if let Ok(mut o) =
+                    self.try_program(ctx, prog, Slot::FileScope, session.stdin_tape())?
+                {
                     o.file_replacement = Some(index);
                     return Ok(Ok(o));
                 }
@@ -571,17 +746,16 @@ impl Evaluator {
             &[Slot::Stmt]
         };
         for &slot in slots {
+            let expr_call = ExprCall {
+                session,
+                input,
+                timed,
+                cacheable,
+            };
             if slot == Slot::Expr && session.must_replay(input) && lex::may_be_array_lvalue(input) {
                 let bounded = codegen::build_lvalue_expr(session, input, timed);
-                if let Ok(o) = self.try_program(bounded, slot, session.stdin_tape())? {
-                    return self.finish_expression(
-                        session,
-                        input,
-                        o,
-                        timed,
-                        ExprPlan::Lvalue,
-                        cacheable,
-                    );
+                if let Ok(o) = self.try_program(ctx, bounded, slot, session.stdin_tape())? {
+                    return self.finish_expression(ctx, expr_call, o, ExprPlan::Lvalue);
                 }
             }
             let normal = if timed {
@@ -589,16 +763,9 @@ impl Evaluator {
             } else {
                 codegen::build(session, input, slot)
             };
-            match self.try_program(normal, slot, session.stdin_tape())? {
+            match self.try_program(ctx, normal, slot, session.stdin_tape())? {
                 Ok(o) if slot == Slot::Expr => {
-                    return self.finish_expression(
-                        session,
-                        input,
-                        o,
-                        timed,
-                        ExprPlan::Normal,
-                        cacheable,
-                    );
+                    return self.finish_expression(ctx, expr_call, o, ExprPlan::Normal);
                 }
                 Ok(o) => return Ok(Ok(o)),
                 Err(diag) if slot == Slot::Stmt => {
@@ -611,7 +778,7 @@ impl Evaluator {
                             codegen::build_scoped_stmt(session, input)
                         };
                         if let Ok(mut o) =
-                            self.try_program(scoped, Slot::Stmt, session.stdin_tape())?
+                            self.try_program(ctx, scoped, Slot::Stmt, session.stdin_tape())?
                         {
                             o.scoped_rebind = true;
                             return Ok(Ok(o));
@@ -623,7 +790,7 @@ impl Evaluator {
                     // preserves their original scalar values without making
                     // unbounded string printing a fallback for arrays.
                     let scalar = codegen::build_scalar_expr(session, input, timed);
-                    if let Ok(o) = self.try_program(scalar, slot, session.stdin_tape())? {
+                    if let Ok(o) = self.try_program(ctx, scalar, slot, session.stdin_tape())? {
                         if cacheable {
                             self.remember_plan(input, timed, ExprPlan::Scalar);
                         }
@@ -644,7 +811,7 @@ impl Evaluator {
             } else {
                 codegen::build_expr_probe(session, input)
             };
-            if let Ok(mut o) = self.try_program(prog, Slot::Expr, session.stdin_tape())? {
+            if let Ok(mut o) = self.try_program(ctx, prog, Slot::Expr, session.stdin_tape())? {
                 o.value = None;
                 o.unprintable = true;
                 if cacheable {
@@ -665,47 +832,32 @@ impl Evaluator {
     }
 
     /// Recover an array that `_Generic` could only report as an address.
-    ///
-    /// An array decays to a pointer before the value printer can see its type,
-    /// so a bare address is the one clue that the input might have been an
-    /// array. Re-printing it through the array-aware wrapper settles the
-    /// question with the real compiler and the real object: the generated code
-    /// falls back to the ordinary printer when the value turns out to be a
-    /// genuine pointer, and it fails to compile outright for values that
-    /// cannot be indexed at all (`void *`, function pointers). Either way the
-    /// original result stands, so this can only add information.
-    ///
-    /// Depth cannot be decided at run time the way array-ness can, so depth 1
-    /// is tried first — it is both the common case and the cheap one — and a
-    /// deeper pass runs only when the elements themselves had no printer.
     fn refine_array(
-        &self,
-        session: &Session,
-        input: &str,
+        &mut self,
+        ctx: &EvalContext,
+        call: ExprCall<'_>,
         outcome: Outcome,
-        timed: bool,
         initial: ExprPlan,
     ) -> Result<(Outcome, ExprPlan)> {
+        let ExprCall {
+            session,
+            input,
+            timed,
+            ..
+        } = call;
         // Re-running the whole session must stay free of consequences.
         if outcome.abnormal.is_some() || session.must_replay(input) {
             return Ok((outcome, initial));
         }
 
-        // An explicit u8 literal is an array regardless of the language mode,
-        // but its element type changed from char before C23 to unsigned char
-        // in C23. In the older modes the ordinary printer therefore renders
-        // it as a C string instead of the address that normally triggers array
-        // refinement. Source spelling gives us stronger evidence here, so run
-        // the bounded raw-byte probe before applying the address heuristic.
-        // The generated probe trusts this conservative source classification
-        // instead of repeating a compiler-sensitive address comparison.
         if session.is_explicit_utf8_array_expr(input) {
             let prog = if timed {
                 codegen::build_utf8_array_expr_timed(session, input)
             } else {
                 codegen::build_utf8_array_expr(session, input)
             };
-            if let Ok(mut candidate) = self.try_program(prog, Slot::Expr, session.stdin_tape())?
+            if let Ok(mut candidate) =
+                self.try_program(ctx, prog, Slot::Expr, session.stdin_tape())?
                 && let Some(rendered) = candidate.value.as_deref().and_then(render_utf8_payload)
             {
                 candidate.value = Some(rendered);
@@ -729,7 +881,8 @@ impl Evaluator {
             } else {
                 codegen::build_array_expr(session, input, depth)
             };
-            let Ok(candidate) = self.try_program(prog, Slot::Expr, session.stdin_tape())? else {
+            let Ok(candidate) = self.try_program(ctx, prog, Slot::Expr, session.stdin_tape())?
+            else {
                 break;
             };
             // No leading brace means the run-time check found a real pointer
@@ -747,27 +900,29 @@ impl Evaluator {
         Ok((best, plan))
     }
 
-    fn remember_plan(&self, input: &str, timed: bool, plan: ExprPlan) {
-        let mut plans = self.expr_plans.borrow_mut();
-        if plans.entries.len() >= 256 {
-            plans.entries.clear();
+    fn remember_plan(&mut self, input: &str, timed: bool, plan: ExprPlan) {
+        if self.expr_plans.entries.len() >= 256 {
+            self.expr_plans.entries.clear();
         }
-        plans.entries.insert((input.to_string(), timed), plan);
+        self.expr_plans
+            .entries
+            .insert((input.to_string(), timed), plan);
     }
 
     fn finish_expression(
-        &self,
-        session: &Session,
-        input: &str,
+        &mut self,
+        ctx: &EvalContext,
+        call: ExprCall<'_>,
         outcome: Outcome,
-        timed: bool,
         initial: ExprPlan,
-        cacheable: bool,
     ) -> Result<std::result::Result<Outcome, String>> {
-        let (outcome, plan) = self.refine_array(session, input, outcome, timed, initial)?;
+        let (outcome, plan) = self.refine_array(ctx, call, outcome, initial)?;
         // UTF-8 rendering depends on the current bytes, not just its type.
-        if cacheable && outcome.abnormal.is_none() && !session.is_explicit_utf8_array_expr(input) {
-            self.remember_plan(input, timed, plan);
+        if call.cacheable
+            && outcome.abnormal.is_none()
+            && !call.session.is_explicit_utf8_array_expr(call.input)
+        {
+            self.remember_plan(call.input, call.timed, plan);
         }
         Ok(Ok(outcome))
     }
@@ -796,21 +951,19 @@ impl Evaluator {
     }
 
     fn try_program(
-        &self,
+        &mut self,
+        ctx: &EvalContext,
         prog: codegen::Program,
         slot: Slot,
         stdin_tape: &[proc::StdinEvent],
     ) -> Result<std::result::Result<Outcome, String>> {
-        match self.compile_program(&prog) {
+        match self.compile_program(ctx, &prog) {
             Ok((exe, warnings)) => {
                 let mut outcome =
-                    self.run(&exe, slot, warnings, prog.uses_stdin_tape, stdin_tape)?;
+                    self.run(ctx, &exe, slot, warnings, prog.uses_stdin_tape, stdin_tape)?;
                 if let Some(report) = &mut outcome.runtime_report {
-                    *report = errmap::remap_runtime(
-                        report,
-                        &self.src_path().display().to_string(),
-                        &prog,
-                    );
+                    *report =
+                        errmap::remap_runtime(report, &ctx.src_path().display().to_string(), &prog);
                 }
                 Ok(Ok(outcome))
             }
@@ -821,12 +974,13 @@ impl Evaluator {
     /// Compilation is independent of execution, allowing repeated benchmark
     /// runs to share one executable and the same mapped diagnostics.
     fn compile_program(
-        &self,
+        &mut self,
+        ctx: &EvalContext,
         prog: &codegen::Program,
     ) -> std::result::Result<(PathBuf, String), String> {
-        let src = self.src_path().display().to_string();
+        let src = ctx.src_path().display().to_string();
         let (start, count) = (prog.new_start_line, prog.new_line_count);
-        match self.compile_text(&prog.src) {
+        match self.compile_text(ctx, &prog.src) {
             Ok((exe, warns)) => {
                 let warnings = errmap::only_new(&errmap::remap(
                     &warns,
@@ -853,6 +1007,7 @@ impl Evaluator {
 
     fn run(
         &self,
+        ctx: &EvalContext,
         exe: &PathBuf,
         slot: Slot,
         warnings: String,
@@ -860,6 +1015,7 @@ impl Evaluator {
         stdin_tape: &[proc::StdinEvent],
     ) -> Result<Outcome> {
         self.run_command(
+            ctx,
             Command::new(exe),
             slot,
             warnings,
@@ -870,6 +1026,7 @@ impl Evaluator {
 
     fn run_command(
         &self,
+        ctx: &EvalContext,
         mut cmd: Command,
         slot: Slot,
         warnings: String,
@@ -889,14 +1046,14 @@ impl Evaluator {
                 self.stream_output,
                 request_tx,
                 self.runtime_checks
-                    .map(|_| self.src_path().display().to_string()),
+                    .map(|_| ctx.src_path().display().to_string()),
             )
         });
         let start_time = std::time::Instant::now();
         let cap = if taped {
             proc::run_observed_with_stdin_tape(
                 &mut cmd,
-                self.timeout,
+                ctx.timeout,
                 stdin_tape,
                 self.allow_program_stdin,
                 request_rx,
@@ -905,12 +1062,12 @@ impl Evaluator {
         } else if let Some(live) = &live {
             proc::run_observed(
                 &mut cmd,
-                self.timeout,
+                ctx.timeout,
                 self.allow_program_stdin,
                 live.observers(),
             )
         } else {
-            proc::run_captured(&mut cmd, self.timeout, self.allow_program_stdin)
+            proc::run_captured(&mut cmd, ctx.timeout, self.allow_program_stdin)
         }
         .with_context(|| {
             i18n::text_with(
@@ -928,7 +1085,7 @@ impl Evaluator {
         let (err, stderr_report) = if self.runtime_checks.is_some()
             && cap.status.is_some_and(|status| !status.success())
         {
-            runtime_checks::split_stderr(&raw_err, &self.src_path().display().to_string())
+            runtime_checks::split_stderr(&raw_err, &ctx.src_path().display().to_string())
         } else {
             (raw_err.as_str(), None)
         };
@@ -964,7 +1121,7 @@ impl Evaluator {
             })
         } else if checked_failure {
             Some(if cap.status.is_none() {
-                format!("Runtime check timed out after {}s.", self.timeout.as_secs())
+                format!("Runtime check timed out after {}s.", ctx.timeout.as_secs())
             } else if runtime_report.is_some() {
                 "Runtime check failed.".to_string()
             } else if cap.stdout_truncated || cap.stderr_truncated {
@@ -978,7 +1135,7 @@ impl Evaluator {
             match cap.status {
                 None => Some(i18n::text_with(
                     "program-killed",
-                    &[("seconds", self.timeout.as_secs().to_string())],
+                    &[("seconds", ctx.timeout.as_secs().to_string())],
                 )),
                 Some(st) => describe_abnormal(&st),
             }
@@ -1034,60 +1191,49 @@ impl Evaluator {
             .as_ref()
             .is_some_and(|live| live.terminal_needs_newline());
 
-        Ok(Outcome {
-            slot,
-            output: if self.stream_output {
-                String::new()
-            } else {
-                out_parts.output
-            },
-            value: out_parts.value.filter(|_| {
-                slot == Slot::Expr
-                    && !checked_failure
-                    && out_parts.done
-                    && err_parts.done
-                    && !cap.stdout_truncated
-                    && !cap.stderr_truncated
-            }),
-            errors,
-            runtime_report,
-            streamed_output_needs_newline,
-            stdin_events: cap.stdin_recorded,
-            warnings,
-            abnormal,
-            rewritten: None,
-            scoped_rebind: false,
-            source_scoped_rebind: false,
-            file_replacement: None,
-            unprintable: false,
-            duration,
-            timed_duration,
-        })
+        let mut outcome = Outcome::new(slot, duration);
+        outcome.output = if self.stream_output {
+            String::new()
+        } else {
+            out_parts.output
+        };
+        outcome.value = out_parts.value.filter(|_| {
+            slot == Slot::Expr
+                && !checked_failure
+                && out_parts.done
+                && err_parts.done
+                && !cap.stdout_truncated
+                && !cap.stderr_truncated
+        });
+        outcome.errors = errors;
+        outcome.runtime_report = runtime_report;
+        outcome.streamed_output_needs_newline = streamed_output_needs_newline;
+        outcome.stdin_events = cap.stdin_recorded;
+        outcome.warnings = warnings;
+        outcome.abnormal = abnormal;
+        outcome.timed_duration = timed_duration;
+        Ok(outcome)
     }
 
-    /// Benchmark an expression or statement without committing it to the session.
-    pub fn timeit(&self, session: &Session, input: &str) -> Result<Eval> {
-        #[cfg(any(unix, windows))]
-        if let Some(resident) = &self.resident {
-            return resident.borrow_mut().timeit(self, session, input);
-        }
+    fn timeit(&mut self, ctx: &EvalContext, session: &Session, input: &str) -> Result<Eval> {
         let mut prog = codegen::build_timeit_probe(session, input);
-        let (exe, warnings) = match self.compile_program(&prog) {
+        let (exe, warnings) = match self.compile_program(ctx, &prog) {
             Ok(compiled) => compiled,
             Err(_) if !input.trim_end().ends_with(';') => {
                 let patched = format!("{};", input.trim_end());
                 prog = codegen::build_timeit_probe(session, &patched);
-                match self.compile_program(&prog) {
+                match self.compile_program(ctx, &prog) {
                     Ok(compiled) => compiled,
                     Err(diag) => return Ok(Eval::CompileError(diag)),
                 }
             }
             Err(diag) => return Ok(Eval::CompileError(diag)),
         };
-        self.timeit_report(|loops| {
+        timeit_report(ctx.timeout, |loops| {
             let mut command = Command::new(&exe);
             command.arg(loops.to_string());
             self.run_command(
+                ctx,
                 command,
                 Slot::Expr,
                 warnings.clone(),
@@ -1096,117 +1242,107 @@ impl Evaluator {
             )
         })
     }
+}
 
-    /// Calibrate a loop count against `run` (which executes the benchmark
-    /// that many times and reports elapsed nanoseconds as its value), sample
-    /// it repeatedly and render the statistics. Shared by replay and resident.
-    pub(crate) fn timeit_report(
-        &self,
-        mut run: impl FnMut(u64) -> Result<Outcome>,
-    ) -> Result<Eval> {
-        // A single fast iteration may measure zero on a coarse host clock.
-        // Reuse this executable and grow by at most 10x per calibration run,
-        // rather than extrapolating zero nanoseconds into 100 million calls.
-        let target_ns = (self.timeout.as_nanos() / 10).clamp(1, 100_000_000) as u64;
-        let mut loops = 1;
-        let mut calibration = run(loops)?;
-        loop {
-            if calibration.abnormal.is_some() {
-                return Ok(Eval::Done(Box::new(calibration)));
-            }
-            let elapsed_ns = calibration
-                .value
-                .as_deref()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let Some(next) = next_timeit_loops(loops, elapsed_ns, target_ns) else {
-                break;
-            };
-            loops = next;
-            calibration = run(loops)?;
+/// Calibrate a loop count against `run` (which executes the benchmark that many
+/// times and reports elapsed nanoseconds as its value), sample it repeatedly
+/// and render the statistics. Shared by replay and resident.
+pub(crate) fn timeit_report(
+    timeout: Duration,
+    mut run: impl FnMut(u64) -> Result<Outcome>,
+) -> Result<Eval> {
+    // A single fast iteration may measure zero on a coarse host clock.
+    // Reuse this executable and grow by at most 10x per calibration run,
+    // rather than extrapolating zero nanoseconds into 100 million calls.
+    let target_ns = (timeout.as_nanos() / 10).clamp(1, 100_000_000) as u64;
+    let mut loops = 1;
+    let mut calibration = run(loops)?;
+    loop {
+        if calibration.abnormal.is_some() {
+            return Ok(Eval::Done(Box::new(calibration)));
         }
-
-        let rounds = 5;
-        let mut samples_ns = Vec::with_capacity(rounds);
-        let mut last_outcome = calibration;
-        for _ in 0..rounds {
-            let outcome = run(loops)?;
-            if outcome.abnormal.is_some() {
-                return Ok(Eval::Done(Box::new(outcome)));
-            }
-            if let Some(ns) = outcome
-                .value
-                .as_deref()
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                samples_ns.push(ns as f64 / loops as f64);
-                last_outcome = outcome;
-            }
-        }
-        if samples_ns.is_empty() {
-            let elapsed_ns = last_outcome
-                .value
-                .as_deref()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            samples_ns.push(elapsed_ns as f64 / loops as f64);
-        }
-
-        let count = samples_ns.len() as f64;
-        let mean = samples_ns.iter().sum::<f64>() / count;
-        let variance = if samples_ns.len() > 1 {
-            samples_ns.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (count - 1.0)
-        } else {
-            0.0
+        let elapsed_ns = calibration
+            .value
+            .as_deref()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let Some(next) = next_timeit_loops(loops, elapsed_ns, target_ns) else {
+            break;
         };
-        let std_dev = variance.sqrt();
-
-        let (mean_str, dev_str) = format_timeit_stats(mean, std_dev);
-        let report = i18n::text_with(
-            "timeit-report",
-            &[
-                ("mean", mean_str),
-                ("deviation", dev_str),
-                ("runs", samples_ns.len().to_string()),
-                (
-                    "run-word",
-                    i18n::text(if samples_ns.len() == 1 {
-                        "timeit-run"
-                    } else {
-                        "timeit-runs"
-                    }),
-                ),
-                ("loops", format_integer(loops)),
-                (
-                    "loop-word",
-                    i18n::text(if loops == 1 {
-                        "timeit-loop"
-                    } else {
-                        "timeit-loops"
-                    }),
-                ),
-            ],
-        );
-
-        Ok(Eval::Done(Box::new(Outcome {
-            slot: Slot::Expr,
-            output: last_outcome.output,
-            value: Some(report),
-            errors: last_outcome.errors,
-            runtime_report: last_outcome.runtime_report,
-            streamed_output_needs_newline: last_outcome.streamed_output_needs_newline,
-            stdin_events: Vec::new(),
-            warnings: last_outcome.warnings,
-            abnormal: None,
-            rewritten: None,
-            scoped_rebind: false,
-            source_scoped_rebind: false,
-            file_replacement: None,
-            unprintable: false,
-            duration: last_outcome.duration,
-            timed_duration: None,
-        })))
+        loops = next;
+        calibration = run(loops)?;
     }
+
+    let rounds = 5;
+    let mut samples_ns = Vec::with_capacity(rounds);
+    let mut last_outcome = calibration;
+    for _ in 0..rounds {
+        let outcome = run(loops)?;
+        if outcome.abnormal.is_some() {
+            return Ok(Eval::Done(Box::new(outcome)));
+        }
+        if let Some(ns) = outcome
+            .value
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            samples_ns.push(ns as f64 / loops as f64);
+            last_outcome = outcome;
+        }
+    }
+    if samples_ns.is_empty() {
+        let elapsed_ns = last_outcome
+            .value
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        samples_ns.push(elapsed_ns as f64 / loops as f64);
+    }
+
+    let count = samples_ns.len() as f64;
+    let mean = samples_ns.iter().sum::<f64>() / count;
+    let variance = if samples_ns.len() > 1 {
+        samples_ns.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (count - 1.0)
+    } else {
+        0.0
+    };
+    let std_dev = variance.sqrt();
+
+    let (mean_str, dev_str) = format_timeit_stats(mean, std_dev);
+    let report = i18n::text_with(
+        "timeit-report",
+        &[
+            ("mean", mean_str),
+            ("deviation", dev_str),
+            ("runs", samples_ns.len().to_string()),
+            (
+                "run-word",
+                i18n::text(if samples_ns.len() == 1 {
+                    "timeit-run"
+                } else {
+                    "timeit-runs"
+                }),
+            ),
+            ("loops", format_integer(loops)),
+            (
+                "loop-word",
+                i18n::text(if loops == 1 {
+                    "timeit-loop"
+                } else {
+                    "timeit-loops"
+                }),
+            ),
+        ],
+    );
+
+    let mut outcome = Outcome::new(Slot::Expr, last_outcome.duration);
+    outcome.output = last_outcome.output;
+    outcome.value = Some(report);
+    outcome.errors = last_outcome.errors;
+    outcome.runtime_report = last_outcome.runtime_report;
+    outcome.streamed_output_needs_newline = last_outcome.streamed_output_needs_newline;
+    outcome.warnings = last_outcome.warnings;
+    Ok(Eval::Done(Box::new(outcome)))
 }
 
 /// Bound calibration growth even when the host clock reports zero or a very
@@ -1226,7 +1362,7 @@ fn next_timeit_loops(loops: u64, elapsed_ns: u64, target_ns: u64) -> Option<u64>
     )
 }
 
-fn render_utf8_payload(value: &str) -> Option<String> {
+pub(crate) fn render_utf8_payload(value: &str) -> Option<String> {
     const LIMIT: usize = 100;
 
     let payload = value.strip_prefix(M_UTF8)?;
@@ -2164,11 +2300,11 @@ mod tests {
                 session.commit(&format!("int item_{index} = {index};"), Slot::Stmt);
             }
             for target in ["value", "pointer", "matrix"] {
-                let ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+                let mut ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
                 let mut samples = Vec::new();
                 let mut counts = Vec::new();
                 for _ in 0..3 {
-                    ev.compile_count.set(0);
+                    ev.reset_compile_count();
                     let start = std::time::Instant::now();
                     let Eval::Done(outcome) = ev.eval(&session, target).unwrap() else {
                         panic!("benchmark failed");
@@ -2176,7 +2312,7 @@ mod tests {
                     assert!(outcome.abnormal.is_none());
                     std::hint::black_box(outcome.value);
                     samples.push(start.elapsed().as_secs_f64() * 1000.0);
-                    counts.push(ev.compile_count.get());
+                    counts.push(ev.compile_count());
                 }
                 samples.sort_by(f64::total_cmp);
                 println!(
@@ -2196,7 +2332,7 @@ mod tests {
         println!("compiler: {}", tc.version);
         println!("statements,compile_ms,total_ms");
         // Warm up compiler binaries and OS caches before timing count = 0.
-        let warm_ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+        let mut warm_ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
         let warm_session = Session::default();
         for _ in 0..3 {
             let _ = warm_ev.eval(&warm_session, "1 + 1").unwrap();
@@ -2213,7 +2349,7 @@ mod tests {
                 };
                 session.commit(&stmt, Slot::Stmt);
             }
-            let ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
+            let mut ev = Evaluator::new(tc.clone(), Duration::from_secs(15)).unwrap();
             let prog = codegen::build(&session, "base + 1", Slot::Expr);
             // Warm up once per size.
             let _ = ev.compile_text(&prog.src).expect("warmup compile");
@@ -2378,7 +2514,7 @@ mod tests {
         res_heavy_ms.sort_by(f64::total_cmp);
 
         let replay_tc = crate::toolchain::Toolchain::detect(None, None).unwrap();
-        let replay_ev = Evaluator::new(replay_tc.clone(), Duration::from_secs(30)).unwrap();
+        let mut replay_ev = Evaluator::new(replay_tc.clone(), Duration::from_secs(30)).unwrap();
         let mut replay_session = Session::default();
         replay_session.commit(heavy, Slot::Stmt);
         let mut replay_heavy_ms = Vec::new();

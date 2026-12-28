@@ -268,11 +268,8 @@ fn main() -> Result<std::process::ExitCode> {
         language,
     };
 
-    let tc = if args.resident {
-        toolchain::Toolchain::detect_for_resident(args.cc.as_deref(), args.std.as_deref())?
-    } else {
-        toolchain::Toolchain::detect(args.cc.as_deref(), args.std.as_deref())?
-    };
+    let tc =
+        toolchain::Toolchain::detect_for(args.cc.as_deref(), args.std.as_deref(), args.resident)?;
     let mut ev = Evaluator::new(tc, Duration::from_secs(args.timeout))?;
     if args.resident {
         ev.enable_resident()?;
@@ -316,7 +313,7 @@ fn main() -> Result<std::process::ExitCode> {
             "{} {}  ·  {}",
             ui.bold("c-shell"),
             env!("CARGO_PKG_VERSION"),
-            ev.tc.describe()
+            ev.tc().describe()
         );
         println!("{}", ui.dim(&ui.text("startup-hint")));
         if std::env::var_os("C_SHELL_WEB").is_none() {
@@ -505,8 +502,7 @@ fn submit(
     session.counter = n;
     session.remember_input(n, raw);
 
-    // Nothing is replayed in resident mode, so the replay warning is moot.
-    let external_warning = !ev.is_resident() && warn_external_replay(raw, session, ui, style);
+    let external_warning = warn_external_replay(raw, session, ev, ui, style);
 
     match ev.eval(session, raw)? {
         Eval::CompileError(diag) => {
@@ -636,8 +632,18 @@ pub(crate) fn finish_input(
     o.abnormal.is_none()
 }
 
-/// Emit the once-per-session warning before an input can affect external state.
-pub(crate) fn warn_external_replay(raw: &str, session: &Session, ui: &Ui, style: Style) -> bool {
+/// Emit the once-per-session warning before an input can affect external state
+/// under replay mode. Resident mode executes each input once and stays quiet.
+pub(crate) fn warn_external_replay(
+    raw: &str,
+    session: &Session,
+    ev: &Evaluator,
+    ui: &Ui,
+    style: Style,
+) -> bool {
+    if ev.is_resident() {
+        return false;
+    }
     let bare = style == Style::Bare;
     let external_calls = lex::external_replay_calls(raw)
         .into_iter()
