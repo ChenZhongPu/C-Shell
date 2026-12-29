@@ -595,7 +595,6 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal_and_symlink_escapes() {
-        let outside = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let fs = WorkspaceFs::new(workspace.path().to_path_buf()).unwrap();
 
@@ -615,6 +614,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let outside = tempfile::tempdir().unwrap();
             let secret = outside.path().join("outside.ipynb");
             std::fs::write(&secret, Notebook::empty().to_pretty_json().unwrap()).unwrap();
             let link = workspace.path().join("escape.ipynb");

@@ -791,6 +791,11 @@ pub(crate) mod windows {
 
     pub struct Job(HANDLE);
 
+    // SAFETY: Win32 Job Object handles are process-wide kernel handles with no
+    // thread affinity; transferring ownership across threads (`TerminateJobObject`
+    // / `CloseHandle`) is sound.
+    unsafe impl Send for Job {}
+
     /// Never enter a blocking line read just because a wrapped call emitted
     /// its begin marker: libc may finish from its own buffer a moment later.
     /// Console reads start only once Enter is queued; pipes read only bytes
