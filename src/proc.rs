@@ -37,17 +37,28 @@ use wait_timeout::ChildExt;
 pub const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_HANDLER_DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn begin_input() {
     INTERRUPTED.store(false, Ordering::Relaxed);
+}
+pub(crate) fn request_interrupt() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
 }
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
+/// Disable installing the REPL's SIGINT / console Ctrl-C handler in this
+/// process. `--web` calls this before probing toolchains or spawning kernels
+/// so `tokio::signal::ctrl_c()` keeps exclusive control of Ctrl-C shutdown.
+pub(crate) fn disable_interrupt_handler() {
+    INTERRUPT_HANDLER_DISABLED.store(true, Ordering::Relaxed);
+}
+
 pub(crate) fn install_interrupt_handler() {
     use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
+    if INTERRUPT_HANDLER_DISABLED.load(Ordering::Relaxed) || !std::io::stdin().is_terminal() {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

@@ -400,7 +400,11 @@ pub struct CPrompt {
 /// A word starting the line with `%` completes against the magic commands;
 /// an identifier completes against C keywords, stdlib staples and every name
 /// the session has mentioned.
-fn completion_candidates(line: &str, pos: usize, idents: &[String]) -> (usize, Vec<String>) {
+pub(crate) fn completion_candidates(
+    line: &str,
+    pos: usize,
+    idents: &[String],
+) -> (usize, Vec<String>) {
     let b = line.as_bytes();
     let mut start = pos;
     while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {

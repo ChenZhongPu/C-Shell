@@ -694,6 +694,552 @@ fn web_mode_serves_a_local_pty_repl_behind_a_random_path() {
 }
 
 #[test]
+fn web_notebook_supports_file_tree_execution_checkpoints_and_export() {
+    let workspace = tempfile::tempdir().expect("notebook workspace tempdir");
+    let child = Command::new(env!("CARGO_BIN_EXE_c-shell"))
+        .current_dir(workspace.path())
+        .args(["--web", "--no-open", "--lang", "en", "--no-color"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start c-shell --web in workspace");
+    let mut child = ChildGuard(child);
+    let stdout = child.0.stdout.take().expect("web server stdout");
+    let mut stdout = BufReader::new(stdout);
+    let mut first_line = String::new();
+    stdout
+        .read_line(&mut first_line)
+        .expect("read browser workbench URL");
+    let url = first_line
+        .split_whitespace()
+        .find(|word| word.starts_with("http://127.0.0.1:"))
+        .expect("missing local browser URL")
+        .to_string();
+    let (authority, token_path) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .expect("HTTP URL parts");
+    let origin = format!("http://{authority}");
+
+    let http_req = |method: &str, path: &str, body: Option<&str>, custom_origin: Option<&str>| {
+        let mut stream = TcpStream::connect(authority).expect("connect local web API");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("set HTTP read timeout");
+        let payload = body.unwrap_or("");
+        let origin_hdr = custom_origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let content_hdr = if body.is_some() {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            )
+        } else {
+            String::new()
+        };
+        write!(
+            stream,
+            "{method} /{token_path}{path} HTTP/1.1\r\nHost: {authority}\r\n{origin_hdr}{content_hdr}Connection: close\r\n\r\n{payload}"
+        )
+        .expect("send HTTP request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read HTTP response");
+        let (head, resp_body) = raw.split_once("\r\n\r\n").expect("HTTP split head/body");
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("HTTP status code");
+        (status, head.to_string(), resp_body.to_string())
+    };
+
+    // 1. Default page keeps Terminal active and serves CodeMirror 6 + notebook.js,
+    //    bottom-left Light/Dark/System theme controls (defaulting to System), and top tooltips.
+    let (status, _, page) = http_req("GET", "", None, None);
+    assert_eq!(status, 200);
+    assert!(page.contains("<script defer src=\"codemirror.js\"></script>"));
+    assert!(page.contains("<script defer src=\"notebook.js\"></script>"));
+    assert!(page.contains("id=\"tab-terminal\""));
+    assert!(page.contains("id=\"tab-notebook\""));
+    assert!(page.contains("id=\"bottombar\""));
+    assert!(page.contains("id=\"theme-system\""));
+    assert!(page.contains("id=\"theme-light\""));
+    assert!(page.contains("id=\"theme-dark\""));
+    assert!(page.contains("id=\"ui-tooltip\""));
+
+    let (cm_status, cm_head, cm_body) = http_req("GET", "codemirror.js", None, None);
+    assert_eq!(cm_status, 200);
+    assert!(cm_head.contains("content-type: text/javascript"));
+    assert!(cm_body.contains("CShellCM"));
+
+    // 2. Security: reject cross-origin mutating requests and path traversal.
+    let (forbid, _, _) = http_req(
+        "POST",
+        "api/file",
+        Some(r#"{"dir":"","kind":"notebook"}"#),
+        Some("http://evil.invalid"),
+    );
+    assert_eq!(forbid, 403);
+
+    let (trav, _, _) = http_req("GET", "api/tree?path=..", None, None);
+    assert_eq!(trav, 400);
+
+    // 3. Create a notebook in workspace and list it via the file tree.
+    let (created_status, _, created_body) = http_req(
+        "POST",
+        "api/file",
+        Some(r#"{"dir":"","kind":"notebook"}"#),
+        Some(&origin),
+    );
+    assert_eq!(created_status, 201, "{created_body}");
+    assert!(
+        created_body.contains("\"Untitled.ipynb\""),
+        "{created_body}"
+    );
+    assert!(
+        workspace.path().join("Untitled.ipynb").is_file(),
+        "notebook was not written to workspace"
+    );
+    assert!(
+        workspace
+            .path()
+            .join(".ipynb_checkpoints/Untitled-checkpoint.ipynb")
+            .is_file(),
+        "initial Jupyter checkpoint was not created"
+    );
+
+    let (tree_status, _, tree_body) = http_req("GET", "api/tree?path=", None, None);
+    assert_eq!(tree_status, 200, "{tree_body}");
+    assert!(tree_body.contains("\"Untitled.ipynb\""), "{tree_body}");
+    assert!(!tree_body.contains(".ipynb_checkpoints"), "{tree_body}");
+
+    // 4. Execute a multi-statement C cell and a %type magic via the kernel API.
+    let (exec_status, _, exec_body) = http_req(
+        "POST",
+        "api/kernel/execute",
+        Some(
+            r#"{"id":"Untitled.ipynb","code":"int add(int a, int b) { return a + b; }\nint v = add(19, 23);\nv"}"#,
+        ),
+        Some(&origin),
+    );
+    assert_eq!(exec_status, 200, "{exec_body}");
+    assert!(exec_body.contains("\"ok\":true"), "{exec_body}");
+    assert!(exec_body.contains("\"42\""), "{exec_body}");
+
+    let (magic_status, _, magic_body) = http_req(
+        "POST",
+        "api/kernel/execute",
+        Some(r#"{"id":"Untitled.ipynb","code":"%type v"}"#),
+        Some(&origin),
+    );
+    assert_eq!(magic_status, 200, "{magic_body}");
+    assert!(magic_body.contains("int\\n"), "{magic_body}");
+
+    // 5. CodeMirror Tab completion endpoint returns session symbols and C keywords.
+    let (comp_status, _, comp_body) = http_req(
+        "POST",
+        "api/kernel/complete",
+        Some(r#"{"id":"Untitled.ipynb","line":"pri","pos":3}"#),
+        Some(&origin),
+    );
+    assert_eq!(comp_status, 200, "{comp_body}");
+    assert!(comp_body.contains("\"printf\""), "{comp_body}");
+
+    // 6. Jupyter save conflict detection (409), autosave without overwriting
+    //    checkpoint, checkpoint revert, and .c / .ipynb export.
+    let (load_status, _, load_body) = http_req("GET", "api/file?path=Untitled.ipynb", None, None);
+    assert_eq!(load_status, 200, "{load_body}");
+    let loaded: serde_json::Value = serde_json::from_str(&load_body).expect("parse loaded");
+    let mtime = loaded["mtime_ms"].as_u64().expect("mtime_ms");
+
+    let save_v1 = serde_json::json!({
+        "path": "Untitled.ipynb",
+        "expected_mtime_ms": mtime,
+        "force": false,
+        "create_checkpoint": true,
+        "notebook": {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [{
+                "id": "c1",
+                "cell_type": "code",
+                "metadata": {},
+                "source": ["int saved_v1 = 10;\n", "saved_v1"],
+                "execution_count": 1,
+                "outputs": []
+            }]
+        }
+    });
+    let (s1, _, s1_body) = http_req("PUT", "api/file", Some(&save_v1.to_string()), Some(&origin));
+    assert_eq!(s1, 200, "{s1_body}");
+    let s1_json: serde_json::Value = serde_json::from_str(&s1_body).unwrap();
+    let mtime1 = s1_json["mtime_ms"].as_u64().unwrap();
+
+    // Autosave writes v2 without touching the checkpoint.
+    let save_v2 = serde_json::json!({
+        "path": "Untitled.ipynb",
+        "expected_mtime_ms": mtime1,
+        "force": false,
+        "create_checkpoint": false,
+        "notebook": {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [{
+                "id": "c1",
+                "cell_type": "code",
+                "metadata": {},
+                "source": ["int autosaved_v2 = 99;"],
+                "execution_count": 2,
+                "outputs": []
+            }]
+        }
+    });
+    let (s2, _, s2_body) = http_req("PUT", "api/file", Some(&save_v2.to_string()), Some(&origin));
+    assert_eq!(s2, 200, "{s2_body}");
+
+    // Stale expected_mtime_ms returns 409 Conflict.
+    let stale_save = serde_json::json!({
+        "path": "Untitled.ipynb",
+        "expected_mtime_ms": 1,
+        "force": false,
+        "create_checkpoint": false,
+        "notebook": save_v1["notebook"]
+    });
+    let (conflict_status, _, conflict_body) = http_req(
+        "PUT",
+        "api/file",
+        Some(&stale_save.to_string()),
+        Some(&origin),
+    );
+    assert_eq!(conflict_status, 409, "{conflict_body}");
+    assert!(
+        conflict_body.contains("\"conflict\":true"),
+        "{conflict_body}"
+    );
+
+    // Revert to checkpoint brings back saved_v1 (not autosaved_v2).
+    let (rev_status, _, rev_body) = http_req(
+        "POST",
+        "api/checkpoint/revert",
+        Some(r#"{"path":"Untitled.ipynb"}"#),
+        Some(&origin),
+    );
+    assert_eq!(rev_status, 200, "{rev_body}");
+    assert!(rev_body.contains("saved_v1"), "{rev_body}");
+    assert!(!rev_body.contains("autosaved_v2"), "{rev_body}");
+
+    // Export as standalone .c and .ipynb.
+    let (exp_c_status, exp_c_head, exp_c_body) =
+        http_req("GET", "api/export?path=Untitled.ipynb&format=c", None, None);
+    assert_eq!(exp_c_status, 200, "{exp_c_body}");
+    assert!(
+        exp_c_head.contains("filename=\"Untitled.c\""),
+        "{exp_c_head}"
+    );
+    assert!(exp_c_body.contains("int main(void)"), "{exp_c_body}");
+    assert!(exp_c_body.contains("int saved_v1 = 10;"), "{exp_c_body}");
+
+    // Import a .c file into the workspace as a notebook.
+    let (imp_status, _, imp_body) = http_req(
+        "POST",
+        "api/import",
+        Some(r#"{"dir":"","filename":"hello.c","content":"int k = 7;\nk * 6"}"#),
+        Some(&origin),
+    );
+    assert_eq!(imp_status, 201, "{imp_body}");
+    assert!(imp_body.contains("\"hello.ipynb\""), "{imp_body}");
+    assert!(workspace.path().join("hello.ipynb").is_file());
+}
+
+#[test]
+fn web_mode_prefers_clang_repl_and_falls_back_with_recommendation() {
+    let start_and_query = |extra_args: &[&str],
+                           custom_path: Option<&std::ffi::OsStr>,
+                           lang: &str,
+                           expect_tip: bool| {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_c-shell"));
+        cmd.current_dir(workspace.path())
+            .args(["--web", "--no-open", "--lang", lang, "--no-color"])
+            .args(extra_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(path_env) = custom_path {
+            cmd.env("PATH", path_env);
+        }
+        let child = cmd.spawn().expect("start c-shell --web");
+        let mut child = ChildGuard(child);
+        let stdout = child.0.stdout.take().expect("web stdout");
+        let mut reader = BufReader::new(stdout);
+
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).expect("read URL line");
+        let url = line1
+            .find("http://127.0.0.1:")
+            .map(|start| line1[start..].split_whitespace().next().unwrap_or(""))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| panic!("missing URL line: {line1:?}"))
+            .to_string();
+        let mut line2 = String::new();
+        reader.read_line(&mut line2).expect("read stop hint");
+        let mut line3 = String::new();
+        if expect_tip {
+            reader.read_line(&mut line3).expect("read fallback hint");
+        }
+
+        let (authority, token_path) = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once('/'))
+            .expect("URL parts");
+        let origin = format!("http://{authority}");
+
+        let mut stream = TcpStream::connect(authority).expect("connect status");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("timeout");
+        write!(
+                stream,
+                "GET /{token_path}api/kernel/status HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("send status request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read status");
+        let (_, body) = raw.split_once("\r\n\r\n").expect("split status");
+        let status: serde_json::Value = serde_json::from_str(body).expect("parse status json");
+
+        // Also execute a trivial C cell to prove the selected toolchain works.
+        let payload = r#"{"code":"6 * 7"}"#;
+        let mut exec_stream = TcpStream::connect(authority).expect("connect execute");
+        exec_stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("exec timeout");
+        write!(
+                exec_stream,
+                "POST /{token_path}api/kernel/execute HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .expect("send execute request");
+        let mut exec_raw = String::new();
+        exec_stream
+            .read_to_string(&mut exec_raw)
+            .expect("read execute");
+        let (_, exec_body) = exec_raw.split_once("\r\n\r\n").expect("split execute");
+        let exec: serde_json::Value = serde_json::from_str(exec_body).expect("parse execute json");
+
+        (line3, status, exec)
+    };
+
+    // 1. When `clang-repl` is available on PATH, `--web` auto-selects it.
+    if clang_repl_available() {
+        let (_, status, exec) = start_and_query(&[], None, "en", false);
+        assert_eq!(status["resident"], true, "{status}");
+        assert!(status["fallback_hint"].is_null(), "{status}");
+        assert!(
+            status["compiler"]
+                .as_str()
+                .is_some_and(|c| c.contains("clang-repl")),
+            "{status}"
+        );
+        assert_eq!(exec["ok"], true, "{exec}");
+        assert!(exec.to_string().contains("42"), "{exec}");
+    }
+
+    // 2. Explicit `--cc <compiler>` keeps replay mode without a fallback hint.
+    let cc = test_compiler();
+    let cc_str = cc.to_string_lossy().into_owned();
+    let (_, explicit_status, explicit_exec) =
+        start_and_query(&["--cc", &cc_str], None, "en", false);
+    assert_eq!(explicit_status["resident"], false, "{explicit_status}");
+    assert!(
+        explicit_status["fallback_hint"].is_null(),
+        "{explicit_status}"
+    );
+    assert_eq!(explicit_exec["ok"], true, "{explicit_exec}");
+    assert!(explicit_exec.to_string().contains("42"), "{explicit_exec}");
+
+    // 3. When `clang-repl` is absent/unusable on PATH, `--web` falls back to
+    //    replay mode while keeping the real toolchain on PATH, and surfaces
+    //    the localized recommendation to install `clang-repl`.
+    let shadow_bin = tempfile::tempdir().expect("shadow PATH dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = shadow_bin.path().join("clang-repl");
+        std::fs::write(&stub, "#!/bin/sh\nexit 1\n").expect("write clang-repl stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod clang-repl stub");
+    }
+    #[cfg(windows)]
+    {
+        let stub = shadow_bin.path().join("clang-repl.exe");
+        std::fs::write(&stub, b"not-a-valid-pe").expect("write clang-repl.exe stub");
+    }
+    let shadowed_path = match std::env::var_os("PATH") {
+        Some(existing) => {
+            let mut paths = vec![shadow_bin.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&existing));
+            std::env::join_paths(paths).expect("join shadowed PATH")
+        }
+        None => std::ffi::OsString::from(shadow_bin.path()),
+    };
+
+    for (lang, expected) in [
+        ("en", "Install LLVM clang-repl"),
+        ("zh", "推荐安装 LLVM clang-repl"),
+    ] {
+        let (startup_tip, status, exec) =
+            start_and_query(&[], Some(shadowed_path.as_os_str()), lang, true);
+        assert_eq!(status["resident"], false, "{lang}: {status}");
+        assert!(
+            startup_tip.contains(expected),
+            "{lang}: missing startup tip: {startup_tip:?}"
+        );
+        assert!(
+            status["fallback_hint"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{lang}: missing status fallback_hint: {status}"
+        );
+        assert_eq!(exec["ok"], true, "{lang}: {exec}");
+        assert!(exec.to_string().contains("42"), "{lang}: {exec}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn web_mode_stops_promptly_on_ctrl_c_in_a_tty() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::sync::mpsc;
+
+    struct PtyChildGuard(Box<dyn portable_pty::Child + Send + Sync>);
+    impl Drop for PtyChildGuard {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open PTY");
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_c-shell"));
+    cmd.cwd(workspace.path());
+    cmd.args(["--web", "--no-open", "--lang", "en", "--no-color"]);
+    let child = pair.slave.spawn_command(cmd).expect("spawn web in PTY");
+    drop(pair.slave);
+    let mut child = PtyChildGuard(child);
+
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait for the listening URL to appear on the PTY.
+    let mut output = String::new();
+    let url_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let url = loop {
+        if let Some(start) = output.find("http://127.0.0.1:") {
+            let tail = &output[start..];
+            if let Some(end) = tail.find(['\r', '\n', ' ']) {
+                let candidate = &tail[..end];
+                if candidate.ends_with('/') {
+                    break candidate.to_string();
+                }
+            }
+        }
+        let remaining = url_deadline
+            .checked_duration_since(std::time::Instant::now())
+            .unwrap_or_else(|| panic!("timed out waiting for --web URL; output:\n{output}"));
+        let chunk = rx
+            .recv_timeout(remaining)
+            .unwrap_or_else(|_| panic!("PTY closed before --web URL; output:\n{output}"));
+        output.push_str(&String::from_utf8_lossy(&chunk));
+    };
+
+    let (authority, token_path) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .expect("URL parts");
+    let origin = format!("http://{authority}");
+
+    // 1. Execute a Notebook cell so `LiveKernel` / `proc` runs inside the
+    //    `--web` process (which previously overwrote SIGINT when stdin is a TTY).
+    let payload = r#"{"code":"2 + 3"}"#;
+    let mut exec_stream = TcpStream::connect(authority).expect("connect execute");
+    exec_stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("exec timeout");
+    write!(
+        exec_stream,
+        "POST /{token_path}api/kernel/execute HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .expect("send execute request");
+    let mut exec_raw = String::new();
+    exec_stream
+        .read_to_string(&mut exec_raw)
+        .expect("read execute response");
+    assert!(
+        exec_raw.contains("\"ok\":true") && exec_raw.contains("5"),
+        "unexpected execute response:\n{exec_raw}"
+    );
+
+    // 2. Also keep an active terminal WebSocket open when Ctrl-C arrives.
+    let ws_url = format!("{}ws", url.replacen("http://", "ws://", 1));
+    let mut ws_req = ws_url.into_client_request().expect("ws request");
+    ws_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    let (_socket, ws_resp) = connect(ws_req).expect("connect ws");
+    assert_eq!(
+        ws_resp.status(),
+        tungstenite::http::StatusCode::SWITCHING_PROTOCOLS
+    );
+
+    // 3. Send a real Ctrl-C over the controlling PTY and ensure the server exits.
+    writer.write_all(&[0x03]).expect("send Ctrl-C");
+    writer.flush().expect("flush Ctrl-C");
+
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll web child") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "`c-shell --web` did not exit after Ctrl-C in a TTY"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        status.success(),
+        "`c-shell --web` exited unsuccessfully after Ctrl-C: {status:?}"
+    );
+}
+
+#[test]
 fn scanf_stdin_tape_replays_functions_and_loops_without_reading_again() {
     let output = run_evals_with_stdin(
         &[

@@ -13,6 +13,7 @@ mod eval;
 mod i18n;
 mod lex;
 mod magic;
+mod notebook;
 mod proc;
 mod runtime_checks;
 mod session;
@@ -39,7 +40,7 @@ use crate::codegen::Slot;
 use crate::eval::{Eval, Evaluator};
 use crate::i18n::Language;
 use crate::session::Session;
-use crate::ui::Ui;
+use crate::ui::{OutputSink, TerminalSink, Ui};
 
 #[derive(Parser)]
 #[command(
@@ -228,6 +229,32 @@ fn main() -> Result<std::process::ExitCode> {
     i18n::set(language);
 
     if args.web {
+        // Keep Ctrl-C owned by `--web`'s `tokio::signal::ctrl_c()` shutdown
+        // handler rather than letting compiler probes or Notebook kernel runs
+        // overwrite SIGINT / SetConsoleCtrlHandler with the REPL handler.
+        proc::disable_interrupt_handler();
+
+        // In `--web` mode, prefer `clang-repl` automatically when the user did
+        // not request a specific compiler. If `clang-repl` is absent, fall back
+        // to the regular replay toolchain and show a recommendation hint.
+        // Explicit `--resident` retains its strict no-fallback contract.
+        let (use_resident, fallback_hint) = if args.resident {
+            let _ =
+                toolchain::Toolchain::detect_for(args.cc.as_deref(), args.std.as_deref(), true)?;
+            (true, None)
+        } else if args.cc.is_none() {
+            if toolchain::Toolchain::detect_for(None, args.std.as_deref(), true).is_ok() {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some(i18n::text_for(language, "web-recommend-clang-repl")),
+                )
+            }
+        } else {
+            (false, None)
+        };
+
         let mut child_args = Vec::<std::ffi::OsString>::new();
         if let Some(cc) = &args.cc {
             child_args.extend(["--cc".into(), cc.into()]);
@@ -240,13 +267,20 @@ fn main() -> Result<std::process::ExitCode> {
         if args.no_color {
             child_args.push("--no-color".into());
         }
-        if args.resident {
+        if use_resident {
             child_args.push("--resident".into());
         }
+        let workspace_root = std::env::current_dir()?;
         web::serve(web::Config {
             child_args,
+            cc: args.cc,
+            std: args.std,
+            timeout_secs: args.timeout,
+            resident: use_resident,
+            fallback_hint,
             language,
             open_browser: !args.no_open,
+            workspace_root,
         })?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
@@ -318,6 +352,8 @@ fn main() -> Result<std::process::ExitCode> {
         println!("{}", ui.dim(&ui.text("startup-hint")));
         if std::env::var_os("C_SHELL_WEB").is_none() {
             println!("{}", ui.dim(&ui.text("web-launch-hint")));
+        } else if std::env::var_os("C_SHELL_WEB_RECOMMEND_CLANG_REPL").is_some() {
+            println!("{}", ui.dim(&ui.text("web-recommend-clang-repl")));
         }
     }
 
@@ -531,58 +567,46 @@ pub(crate) fn finish_input(
     style: Style,
     external_warning: bool,
 ) -> bool {
+    let mut sink = TerminalSink { ui, style };
+    finish_input_with_sink(raw, o, session, ui, external_warning, &mut sink)
+}
+
+pub(crate) fn finish_input_with_sink(
+    raw: &str,
+    o: crate::eval::Outcome,
+    session: &mut Session,
+    ui: &Ui,
+    external_warning: bool,
+    sink: &mut dyn OutputSink,
+) -> bool {
     let n = session.counter;
-    let bare = style == Style::Bare;
 
     // Live output has already been forwarded by Evaluator. If the C
     // program left a partial line, visibly mark the newline c-shell
     // inserts to protect the following warning, value or prompt.
     if o.streamed_output_needs_newline {
-        println!("{}", ui.inserted_newline_marker());
+        sink.stdout_line(&ui.inserted_newline_marker());
     }
-    let note = |s: &str| {
-        if !bare {
-            println!("{}", ui.dim(s));
-        }
-    };
     if o.rewritten.is_some() {
-        note(&ui.text("note-missing-semicolon"));
+        sink.note_line(&ui.text("note-missing-semicolon"));
     }
     if o.unprintable {
-        let msg = ui.text("unprintable-value");
-        if bare {
-            eprintln!("{msg}");
-        } else {
-            note(&msg);
-        }
+        sink.unprintable_line(&ui.text("unprintable-value"));
     }
     if !o.warnings.trim().is_empty() {
-        let msg = ui.warn(o.warnings.trim_end());
-        if bare {
-            eprintln!("{msg}");
-        } else {
-            println!("{msg}");
-        }
+        sink.warning_line(o.warnings.trim_end());
     }
-    print!("{}", o.output);
+    sink.stdout_raw(&o.output);
     // Programs rarely end their output with a newline, and without
     // this the next prompt would be glued onto the last line.
     if !o.output.is_empty() && !o.output.ends_with('\n') {
-        println!();
+        sink.stdout_raw("\n");
     }
     if !o.errors.is_empty() {
-        if bare {
-            eprint!("{}", o.errors);
-        } else {
-            print!("{}", ui.err(&o.errors));
-        }
+        sink.stderr_raw(&o.errors);
     }
     if let Some(v) = &o.value {
-        if bare {
-            println!("{v}");
-        } else {
-            println!("{}{}", ui.out_label(n), v);
-        }
+        sink.value_line(n, v);
     }
     let committed = o.rewritten.clone().unwrap_or_else(|| raw.to_string());
     match &o.abnormal {
@@ -590,12 +614,8 @@ pub(crate) fn finish_input(
         // replays the whole session, so committing it would make
         // the prompt permanently unusable.
         Some(msg) => {
-            if bare {
-                eprintln!("{msg}");
-            } else {
-                println!("{}", ui.err(msg));
-            }
-            note(&ui.text("note-input-not-kept"));
+            sink.error_line(msg);
+            sink.note_line(&ui.text("note-input-not-kept"));
         }
         None => {
             if let Some(index) = o.file_replacement {
@@ -614,19 +634,19 @@ pub(crate) fn finish_input(
     }
     if o.abnormal.is_none() {
         if o.file_replacement.is_some() {
-            note(&ui.text("note-replaced-file"));
+            sink.note_line(&ui.text("note-replaced-file"));
         } else if o.slot == Slot::FileScope {
-            note(&ui.text("note-added-file"));
+            sink.note_line(&ui.text("note-added-file"));
         }
         if o.scoped_rebind {
-            note(&ui.text("note-shadowed"));
+            sink.note_line(&ui.text("note-shadowed"));
         }
         if !o.stdin_events.is_empty() {
             let message = ui.text_with(
                 "note-stdin-captured",
                 &[("count", o.stdin_events.len().to_string())],
             );
-            note(&message);
+            sink.note_line(&message);
         }
     }
     o.abnormal.is_none()
@@ -641,10 +661,20 @@ pub(crate) fn warn_external_replay(
     ui: &Ui,
     style: Style,
 ) -> bool {
+    let mut sink = TerminalSink { ui, style };
+    warn_external_replay_with_sink(raw, session, ev, ui, &mut sink)
+}
+
+pub(crate) fn warn_external_replay_with_sink(
+    raw: &str,
+    session: &Session,
+    ev: &Evaluator,
+    ui: &Ui,
+    sink: &mut dyn OutputSink,
+) -> bool {
     if ev.is_resident() {
         return false;
     }
-    let bare = style == Style::Bare;
     let external_calls = lex::external_replay_calls(raw)
         .into_iter()
         .filter(|name| name != "scanf" && name != "getchar")
@@ -657,12 +687,7 @@ pub(crate) fn warn_external_replay(
             .collect::<Vec<_>>()
             .join(", ");
         let warning = ui.text_with("external-side-effect-warning", &[("calls", calls)]);
-        let msg = ui.warn(&warning);
-        if bare {
-            eprintln!("{msg}");
-        } else {
-            println!("{msg}");
-        }
+        sink.warning_line(&warning);
     }
     external_warning
 }

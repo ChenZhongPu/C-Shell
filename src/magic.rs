@@ -4,7 +4,6 @@
 //! rule to stay unambiguous.
 
 use anyhow::Result;
-use std::io::Write as _;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -16,7 +15,7 @@ use crate::i18n;
 use crate::proc;
 use crate::session::Session;
 use crate::std_index;
-use crate::ui::Ui;
+use crate::ui::{OutputSink, TerminalSink, Ui};
 
 pub enum Action {
     Continue(bool),
@@ -32,7 +31,7 @@ pub enum Action {
 /// typed inputs carry prompt-width indentation padding. Formatting is
 /// presentation only: evaluation always compiles codegen's unformatted raw
 /// program, regardless of which `%src` view is printed.
-fn format_c(src: &str) -> String {
+pub(crate) fn format_c(src: &str) -> String {
     static CLANG_FORMAT: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     let Some(path) = CLANG_FORMAT.get_or_init(|| which::which("clang-format").ok()) else {
         return src.to_string();
@@ -84,40 +83,36 @@ fn edit_input(args: &[&str], session: &Session) -> std::result::Result<Option<St
     }
 }
 
-fn render_probe(result: Eval, ui: &Ui, missing: &str, style: Style) -> bool {
+fn render_probe(result: Eval, ui: &Ui, missing: &str, sink: &mut dyn OutputSink) -> bool {
     match result {
         Eval::CompileError(diag) => {
-            style.diagnostic(&ui.err(diag.trim_end()));
+            sink.error_line(diag.trim_end());
             false
         }
         Eval::Done(o) => {
             if o.streamed_output_needs_newline {
-                println!("{}", ui.inserted_newline_marker());
+                sink.stdout_line(&ui.inserted_newline_marker());
             }
             if !o.warnings.trim().is_empty() {
-                style.diagnostic(&ui.warn(o.warnings.trim_end()));
+                sink.warning_line(o.warnings.trim_end());
             }
             if !o.output.is_empty() {
-                print!("{}", o.output);
+                sink.stdout_raw(&o.output);
                 if !o.output.ends_with('\n') {
-                    println!();
+                    sink.stdout_raw("\n");
                 }
             }
             if !o.errors.is_empty() {
-                if style == Style::Bare {
-                    eprint!("{}", o.errors);
-                } else {
-                    print!("{}", ui.err(&o.errors));
-                }
+                sink.stderr_raw(&o.errors);
             }
             if let Some(msg) = o.abnormal {
-                style.diagnostic(&ui.err(&msg));
+                sink.error_line(&msg);
                 false
             } else if let Some(value) = o.value {
-                println!("{value}");
+                sink.probe_value_line(&value);
                 true
             } else {
-                style.diagnostic(&ui.err(missing));
+                sink.error_line(missing);
                 false
             }
         }
@@ -242,7 +237,7 @@ fn pad_to_width(text: &str, width: usize) -> String {
     )
 }
 
-fn render_where_header_table(headers: &[&str], ui: &Ui) {
+fn render_where_header_table(headers: &[&str], ui: &Ui, sink: &mut dyn OutputSink) {
     let header_label = ui.text("where-header-column");
     let documentation_label = ui.text("where-doc-column");
 
@@ -273,14 +268,14 @@ fn render_where_header_table(headers: &[&str], ui: &Ui) {
         "-".repeat(documentation_width)
     );
 
-    println!("{}", ui.text("where-headers"));
-    println!("{border}");
-    println!(
+    sink.stdout_line(&ui.text("where-headers"));
+    sink.stdout_line(&border);
+    sink.stdout_line(&format!(
         "| {} | {} |",
         pad_to_width(&header_label, header_width),
         pad_to_width(&documentation_label, documentation_width)
-    );
-    println!("{border}");
+    ));
+    sink.stdout_line(&border);
     for (header, url) in rows {
         let documentation = if url == "-" {
             url.clone()
@@ -289,12 +284,12 @@ fn render_where_header_table(headers: &[&str], ui: &Ui) {
         };
         // Pad from the visible URL width, not from the OSC 8-wrapped string:
         // hyperlink control bytes occupy no terminal columns.
-        println!(
+        sink.stdout_line(&format!(
             "| {header:<header_width$} | {documentation}{} |",
             " ".repeat(documentation_width - terminal_width(&url))
-        );
+        ));
     }
-    println!("{border}");
+    sink.stdout_line(&border);
 }
 
 fn kind_label(kind: std_index::Kind, ui: &Ui) -> String {
@@ -328,26 +323,26 @@ fn localized_index_note(note: &str, ui: &Ui) -> String {
     ui.text(key)
 }
 
-fn render_where(name: &str, ev: &Evaluator, ui: &Ui, style: Style) -> bool {
+fn render_where(name: &str, ev: &Evaluator, ui: &Ui, sink: &mut dyn OutputSink) -> bool {
     let Some(found) = std_index::lookup(name) else {
         let message = ui.text_with("where-not-found", &[("name", name.to_string())]);
-        style.diagnostic(&ui.err(&message));
+        sink.error_line(&message);
         return false;
     };
 
-    println!("{} {}", ui.text("where-name"), found.name);
+    sink.stdout_line(&format!("{} {}", ui.text("where-name"), found.name));
     let kinds = found
         .kinds()
         .into_iter()
         .map(|kind| kind_label(kind, ui))
         .collect::<Vec<_>>()
         .join(" / ");
-    println!("{} {kinds}", ui.text("where-kind"));
+    sink.stdout_line(&format!("{} {kinds}", ui.text("where-kind")));
 
     let headers = found.headers();
-    render_where_header_table(&headers, ui);
+    render_where_header_table(&headers, ui, sink);
     if let Some(signature) = found.signature {
-        println!("{} {signature}", ui.text("where-signature"));
+        sink.stdout_line(&format!("{} {signature}", ui.text("where-signature")));
     }
 
     let since = found.since();
@@ -355,25 +350,19 @@ fn render_where(name: &str, ev: &Evaluator, ui: &Ui, style: Style) -> bool {
         let last = removed
             .previous()
             .expect("no indexed identifier is removed in C89");
-        println!(
-            "{}",
-            ui.text_with(
-                "where-availability-range",
-                &[
-                    ("since", since.label().to_string()),
-                    ("last", last.label().to_string()),
-                    ("removed", removed.label().to_string()),
-                ],
-            )
-        );
+        sink.stdout_line(&ui.text_with(
+            "where-availability-range",
+            &[
+                ("since", since.label().to_string()),
+                ("last", last.label().to_string()),
+                ("removed", removed.label().to_string()),
+            ],
+        ));
     } else {
-        println!(
-            "{}",
-            ui.text_with(
-                "where-availability-later",
-                &[("since", since.label().to_string())],
-            )
-        );
+        sink.stdout_line(&ui.text_with(
+            "where-availability-later",
+            &[("since", since.label().to_string())],
+        ));
     }
 
     let mode = if ev.tc().std.is_empty() {
@@ -388,9 +377,12 @@ fn render_where(name: &str, ev: &Evaluator, ui: &Ui, style: Style) -> bool {
             } else {
                 ui.text("where-unavailable")
             };
-            println!("{} {mode} ({availability})", ui.text("where-selected-mode"));
+            sink.stdout_line(&format!(
+                "{} {mode} ({availability})",
+                ui.text("where-selected-mode")
+            ));
         } else {
-            println!("{} {mode}", ui.text("where-selected-mode"));
+            sink.stdout_line(&format!("{} {mode}", ui.text("where-selected-mode")));
         }
     }
 
@@ -405,25 +397,29 @@ fn render_where(name: &str, ev: &Evaluator, ui: &Ui, style: Style) -> bool {
         .filter(|header| auto_inclusion(header) == Some(AutoInclusion::WhenAvailable))
         .collect::<Vec<_>>();
     if always.is_empty() && conditional.is_empty() {
-        println!("{}", ui.text("where-auto-no"));
+        sink.stdout_line(&ui.text("where-auto-no"));
     } else {
         if !always.is_empty() {
-            println!("{} ({})", ui.text("where-auto-yes"), always.join(", "));
+            sink.stdout_line(&format!(
+                "{} ({})",
+                ui.text("where-auto-yes"),
+                always.join(", ")
+            ));
         }
         if !conditional.is_empty() {
-            println!(
+            sink.stdout_line(&format!(
                 "{} {}",
                 ui.text("where-auto-conditional"),
                 conditional.join(", ")
-            );
+            ));
         }
     }
     if let Some(note) = found.note {
-        println!(
+        sink.stdout_line(&format!(
             "{} {}",
             ui.text("where-note"),
             localized_index_note(note, ui)
-        );
+        ));
     }
     true
 }
@@ -435,6 +431,17 @@ pub fn handle(
     ui: &Ui,
     style: Style,
 ) -> Result<Action> {
+    let mut sink = TerminalSink { ui, style };
+    handle_with_sink(line, session, ev, ui, &mut sink)
+}
+
+pub(crate) fn handle_with_sink(
+    line: &str,
+    session: &mut Session,
+    ev: &mut Evaluator,
+    ui: &Ui,
+    sink: &mut dyn OutputSink,
+) -> Result<Action> {
     let body = line.trim().trim_start_matches('%');
     let mut parts = body.split_whitespace();
     let cmd = parts.next().unwrap_or("");
@@ -444,66 +451,65 @@ pub fn handle(
     let tail = body.get(cmd.len()..).unwrap_or("").trim();
 
     let mut ok = true;
-    let fail = |message: String| {
-        style.diagnostic(&ui.err(&message));
-        false
-    };
 
     match cmd {
         "help" | "h" | "?" => match rest.as_slice() {
-            [] => println!("{}", ui.text("magic-help")),
-            [flag] if *flag == "--verbose" => println!(
-                "{}
-
-{}",
+            [] => sink.stdout_line(&ui.text("magic-help")),
+            [flag] if *flag == "--verbose" => sink.stdout_line(&format!(
+                "{}\n\n{}",
                 ui.text("magic-help"),
                 ui.text("magic-help-notes")
-            ),
-            _ => ok = fail(ui.text("help-usage")),
+            )),
+            _ => {
+                sink.error_line(&ui.text("help-usage"));
+                ok = false;
+            }
         },
         "quit" | "exit" | "q" => return Ok(Action::Quit),
 
-        "clear" => {
-            // ANSI erase-display + cursor-home. This is terminal control, not
-            // color styling, so --no-color deliberately does not disable it.
-            print!("[2J[H");
-            let _ = std::io::stdout().flush();
-        }
+        "clear" => sink.clear_screen(),
 
         "reset" => {
             ev.reset(session);
-            println!("{}", ui.dim(&ui.text("session-cleared")));
+            sink.stdout_line(&ui.dim(&ui.text("session-cleared")));
         }
 
         "header" | "headers" => {
-            println!("{}", ui.dim(&ui.text("headers-intro")));
-            print!("{}", codegen::HEADERS);
+            sink.stdout_line(&ui.dim(&ui.text("headers-intro")));
+            sink.stdout_raw(codegen::HEADERS);
         }
 
         "src" => match rest.as_slice() {
-            [] => println!("{}", format_c(&codegen::build_user_view(session))),
+            [] => sink.stdout_line(&format_c(&codegen::build_user_view(session))),
             [flag] if *flag == "--raw" => {
                 let prog = codegen::build(session, "", Slot::Stmt);
-                println!("{}", format_c(&prog.src));
+                sink.stdout_line(&format_c(&prog.src));
             }
-            _ => ok = fail(ui.text("src-usage")),
+            _ => {
+                sink.error_line(&ui.text("src-usage"));
+                ok = false;
+            }
         },
 
         "edit" => match edit_input(&rest, session) {
             Ok(Some(input)) => return Ok(Action::Prefill(input)),
-            Ok(None) => println!("{}", ui.dim(&ui.text("nothing-to-edit"))),
-            Err(message) => ok = fail(message),
+            Ok(None) => sink.stdout_line(&ui.dim(&ui.text("nothing-to-edit"))),
+            Err(message) => {
+                sink.error_line(&message);
+                ok = false;
+            }
         },
 
         "type" => {
             if tail.is_empty() {
-                ok = fail(ui.text("type-usage"));
+                sink.error_line(&ui.text("type-usage"));
+                ok = false;
             } else {
                 ok = render_probe(
                     ev.type_of(session, tail)?,
                     ui,
                     &ui.text("type-no-result"),
-                    style,
+                    sink,
                 );
             }
         }
@@ -512,7 +518,8 @@ pub fn handle(
             let uppercase = bits_command == "Bits";
             if tail.is_empty() {
                 let usage = ui.text_with("bits-usage", &[("command", bits_command.to_string())]);
-                ok = fail(usage);
+                sink.error_line(&usage);
+                ok = false;
             } else {
                 let result = ev.bits_of(session, tail, uppercase)?;
                 match result {
@@ -521,9 +528,10 @@ pub fn handle(
                             "bits-unsupported",
                             &[("command", bits_command.to_string())],
                         );
-                        ok = fail(message);
+                        sink.error_line(&message);
+                        ok = false;
                     }
-                    result => ok = render_probe(result, ui, &ui.text("bits-no-result"), style),
+                    result => ok = render_probe(result, ui, &ui.text("bits-no-result"), sink),
                 }
             }
         }
@@ -544,7 +552,8 @@ pub fn handle(
                             ("message", message),
                         ],
                     );
-                    ok = fail(usage);
+                    sink.error_line(&usage);
+                    ok = false;
                 }
                 Ok((count, expression)) => {
                     let result = ev.unicode_of(session, expression, encoding, count)?;
@@ -554,10 +563,11 @@ pub fn handle(
                                 "unicode-unsupported",
                                 &[("command", unicode_command.to_string())],
                             );
-                            ok = fail(message);
+                            sink.error_line(&message);
+                            ok = false;
                         }
                         result => {
-                            ok = render_probe(result, ui, &ui.text("unicode-no-result"), style);
+                            ok = render_probe(result, ui, &ui.text("unicode-no-result"), sink);
                         }
                     }
                 }
@@ -565,33 +575,44 @@ pub fn handle(
         }
 
         "where" => match rest.as_slice() {
-            [name] if is_c_identifier(name) => ok = render_where(name, ev, ui, style),
-            _ => ok = fail(ui.text("where-usage")),
+            [name] if is_c_identifier(name) => ok = render_where(name, ev, ui, sink),
+            _ => {
+                sink.error_line(&ui.text("where-usage"));
+                ok = false;
+            }
         },
 
-        "check" if ev.is_resident() => ok = fail(ui.text("check-resident-unavailable")),
+        "check" if ev.is_resident() => {
+            sink.error_line(&ui.text("check-resident-unavailable"));
+            ok = false;
+        }
         "check" => match crate::runtime_checks::parse(tail) {
-            Err(usage) => ok = fail(usage.to_string()),
+            Err(usage) => {
+                sink.error_line(usage);
+                ok = false;
+            }
             Ok((request, input)) => match ev.check(session, input, request) {
-                Err(error) => ok = fail(format!("Unable to run runtime checks: {error}")),
-                Ok(Eval::CompileError(diag)) => ok = fail(diag.trim_end().to_string()),
+                Err(error) => {
+                    sink.error_line(&format!("Unable to run runtime checks: {error}"));
+                    ok = false;
+                }
+                Ok(Eval::CompileError(diag)) => {
+                    sink.error_line(diag.trim_end());
+                    ok = false;
+                }
                 Ok(Eval::Done(outcome)) => {
                     if outcome.streamed_output_needs_newline {
-                        println!("{}", ui.inserted_newline_marker());
+                        sink.stdout_line(&ui.inserted_newline_marker());
                     }
                     if !outcome.warnings.trim().is_empty() {
-                        style.diagnostic(&ui.warn(outcome.warnings.trim_end()));
+                        sink.warning_line(outcome.warnings.trim_end());
                     }
-                    print!("{}", outcome.output);
+                    sink.stdout_raw(&outcome.output);
                     if !outcome.output.is_empty() && !outcome.output.ends_with('\n') {
-                        println!();
+                        sink.stdout_raw("\n");
                     }
                     if !outcome.errors.is_empty() {
-                        if style == Style::Bare {
-                            eprint!("{}", outcome.errors);
-                        } else {
-                            print!("{}", ui.err(&outcome.errors));
-                        }
+                        sink.stderr_raw(&outcome.errors);
                     }
                     if let Some(report) = outcome.runtime_report {
                         for (index, line) in crate::runtime_checks::summarize(&report)
@@ -599,16 +620,17 @@ pub fn handle(
                             .enumerate()
                         {
                             if index == 0 {
-                                style.diagnostic(&ui.warn(line));
+                                sink.warning_line(line);
                             } else {
-                                style.diagnostic(line);
+                                sink.plain_diagnostic_line(line);
                             }
                         }
                         ok = false;
                     } else if let Some(message) = outcome.abnormal {
-                        ok = fail(message);
+                        sink.error_line(&message);
+                        ok = false;
                     } else if let Some(value) = outcome.value {
-                        println!("{value}");
+                        sink.probe_value_line(&value);
                     }
                 }
             },
@@ -616,24 +638,28 @@ pub fn handle(
 
         "time" => {
             if tail.is_empty() {
-                ok = fail(ui.text("time-usage"));
+                sink.error_line(&ui.text("time-usage"));
+                ok = false;
             } else {
                 let n = session.counter + 1;
                 session.counter = n;
                 session.remember_input(n, tail);
-                let warning = crate::warn_external_replay(tail, session, ev, ui, style);
+                let warning = crate::warn_external_replay_with_sink(tail, session, ev, ui, sink);
                 match ev.time(session, tail)? {
-                    Eval::CompileError(diag) => ok = fail(diag.trim_end().to_string()),
+                    Eval::CompileError(diag) => {
+                        sink.error_line(diag.trim_end());
+                        ok = false;
+                    }
                     Eval::Done(o) => {
                         let duration = o.timed_duration;
-                        ok = crate::finish_input(tail, *o, session, ui, style, warning);
+                        ok = crate::finish_input_with_sink(tail, *o, session, ui, warning, sink);
                         let message = match duration {
                             Some(duration) => {
                                 format!("{} {}", ui.text("wall-time"), format_duration(duration))
                             }
                             None => ui.text("wall-time-unavailable"),
                         };
-                        style.diagnostic(&ui.dim(&message));
+                        sink.note_always_line(&message);
                     }
                 }
             }
@@ -641,7 +667,8 @@ pub fn handle(
 
         "timeit" => {
             if tail.is_empty() {
-                ok = fail(ui.text("timeit-usage"));
+                sink.error_line(&ui.text("timeit-usage"));
+                ok = false;
             } else {
                 if session.may_have_side_effects(tail) {
                     let key = if ev.is_resident() {
@@ -649,53 +676,60 @@ pub fn handle(
                     } else {
                         "timeit-state-warning"
                     };
-                    style.diagnostic(&ui.warn(&ui.text(key)));
+                    sink.warning_line(&ui.text(key));
                 }
                 ok = render_probe(
                     ev.timeit(session, tail)?,
                     ui,
                     &ui.text("wall-time-unavailable"),
-                    style,
+                    sink,
                 );
             }
         }
 
         "cc" => {
             if rest.is_empty() {
-                println!("{}", ev.tc().describe());
+                sink.stdout_line(&ev.tc().describe());
             } else {
                 match ev.switch_compiler(session, rest[0]) {
                     Ok(session_reset) => {
                         if session_reset {
-                            style.diagnostic(&ui.dim(&ui.text("resident-compiler-reset")));
+                            sink.note_always_line(&ui.text("resident-compiler-reset"));
                         }
-                        println!("{}", ev.tc().describe());
+                        sink.stdout_line(&ev.tc().describe());
                     }
-                    Err(e) => ok = fail(format!("{e}")),
+                    Err(e) => {
+                        sink.error_line(&format!("{e}"));
+                        ok = false;
+                    }
                 }
             }
         }
 
         "std" => {
             if rest.is_empty() {
-                println!("{}", ev.tc().describe());
+                sink.stdout_line(&ev.tc().describe());
             } else {
                 let want = rest[0].trim_start_matches("-std=");
                 match ev.switch_standard(session, want) {
                     Ok(session_reset) => {
                         if session_reset {
-                            style.diagnostic(&ui.dim(&ui.text("resident-std-reset")));
+                            sink.note_always_line(&ui.text("resident-std-reset"));
                         }
-                        println!("{}", ev.tc().describe());
+                        sink.stdout_line(&ev.tc().describe());
                     }
-                    Err(message) => ok = fail(message),
+                    Err(message) => {
+                        sink.error_line(&message);
+                        ok = false;
+                    }
                 }
             }
         }
 
         other => {
             let message = ui.text_with("unknown-command", &[("command", other.to_string())]);
-            ok = fail(message);
+            sink.error_line(&message);
+            ok = false;
         }
     }
     Ok(Action::Continue(ok))

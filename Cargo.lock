@@ -239,6 +239,8 @@ dependencies = [
  "nu-ansi-term",
  "portable-pty",
  "reedline",
+ "serde",
+ "serde_json",
  "syntect",
  "sys-locale",
  "tempfile",

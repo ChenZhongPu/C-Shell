@@ -2230,7 +2230,7 @@ fn ends_in_possible_compound_literal(input: &str, code: &[bool], close: usize) -
 ///
 /// This lexical routing is exclusive: once input has file-scope shape it is
 /// never retried as a statement, because GCC might accept a nested function.
-fn looks_file_scope(input: &str) -> bool {
+pub(crate) fn looks_file_scope(input: &str) -> bool {
     let t = lex::trim_leading_trivia(input);
     if t.starts_with('#') {
         return true;

@@ -1,6 +1,167 @@
 //! Terminal styling, centralised so `--no-color` has one switch to flip.
 
+use crate::Style;
 use crate::i18n::Language;
+use std::io::Write as _;
+
+/// Destination for REPL and magic output.
+///
+/// CLI and PTY sessions use [`TerminalSink`] to preserve direct terminal
+/// formatting, ANSI color, and stdout/stderr separation. Web Notebook sessions
+/// use [`BufferSink`] to capture structured cell output without writing to the
+/// server's own stdout/stderr.
+pub(crate) trait OutputSink {
+    fn stdout_line(&mut self, text: &str);
+    fn stdout_raw(&mut self, text: &str);
+    fn stderr_raw(&mut self, text: &str);
+    fn warning_line(&mut self, text: &str);
+    fn error_line(&mut self, text: &str);
+    fn note_line(&mut self, text: &str);
+    fn note_always_line(&mut self, text: &str);
+    fn unprintable_line(&mut self, text: &str);
+    fn value_line(&mut self, counter: usize, value: &str);
+    fn probe_value_line(&mut self, value: &str);
+    fn plain_diagnostic_line(&mut self, text: &str);
+    fn clear_screen(&mut self);
+}
+
+pub(crate) struct TerminalSink<'a> {
+    pub(crate) ui: &'a Ui,
+    pub(crate) style: Style,
+}
+
+impl OutputSink for TerminalSink<'_> {
+    fn stdout_line(&mut self, text: &str) {
+        println!("{text}");
+    }
+
+    fn stdout_raw(&mut self, text: &str) {
+        print!("{text}");
+    }
+
+    fn stderr_raw(&mut self, text: &str) {
+        if self.style == Style::Bare {
+            eprint!("{text}");
+        } else {
+            print!("{}", self.ui.err(text));
+        }
+    }
+
+    fn warning_line(&mut self, text: &str) {
+        self.style.diagnostic(&self.ui.warn(text));
+    }
+
+    fn error_line(&mut self, text: &str) {
+        self.style.diagnostic(&self.ui.err(text));
+    }
+
+    fn note_line(&mut self, text: &str) {
+        if self.style != Style::Bare {
+            println!("{}", self.ui.dim(text));
+        }
+    }
+
+    fn note_always_line(&mut self, text: &str) {
+        self.style.diagnostic(&self.ui.dim(text));
+    }
+
+    fn unprintable_line(&mut self, text: &str) {
+        if self.style == Style::Bare {
+            eprintln!("{text}");
+        } else {
+            println!("{}", self.ui.dim(text));
+        }
+    }
+
+    fn value_line(&mut self, counter: usize, value: &str) {
+        if self.style == Style::Bare {
+            println!("{value}");
+        } else {
+            println!("{}{}", self.ui.out_label(counter), value);
+        }
+    }
+
+    fn probe_value_line(&mut self, value: &str) {
+        println!("{value}");
+    }
+
+    fn plain_diagnostic_line(&mut self, text: &str) {
+        self.style.diagnostic(text);
+    }
+
+    fn clear_screen(&mut self) {
+        // ANSI erase-display + cursor-home. This is terminal control, not
+        // color styling, so --no-color deliberately does not disable it.
+        print!("\x1b[2J\x1b[H");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Structured output collector used by the Web Notebook kernel.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct BufferSink {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) notes: Vec<String>,
+    pub(crate) value: Option<String>,
+}
+
+impl OutputSink for BufferSink {
+    fn stdout_line(&mut self, text: &str) {
+        self.stdout.push_str(text);
+        self.stdout.push('\n');
+    }
+
+    fn stdout_raw(&mut self, text: &str) {
+        self.stdout.push_str(text);
+    }
+
+    fn stderr_raw(&mut self, text: &str) {
+        self.stderr.push_str(text);
+    }
+
+    fn warning_line(&mut self, text: &str) {
+        self.warnings.push(text.to_string());
+    }
+
+    fn error_line(&mut self, text: &str) {
+        self.errors.push(text.to_string());
+    }
+
+    fn note_line(&mut self, text: &str) {
+        self.notes.push(text.to_string());
+    }
+
+    fn note_always_line(&mut self, text: &str) {
+        self.notes.push(text.to_string());
+    }
+
+    fn unprintable_line(&mut self, text: &str) {
+        self.notes.push(text.to_string());
+    }
+
+    fn value_line(&mut self, _counter: usize, value: &str) {
+        self.value = Some(value.to_string());
+    }
+
+    fn probe_value_line(&mut self, value: &str) {
+        self.stdout.push_str(value);
+        self.stdout.push('\n');
+    }
+
+    fn plain_diagnostic_line(&mut self, text: &str) {
+        if let Some(last) = self.warnings.last_mut() {
+            last.push('\n');
+            last.push_str(text);
+        } else {
+            self.warnings.push(text.to_string());
+        }
+    }
+
+    fn clear_screen(&mut self) {}
+}
 
 pub struct Ui {
     pub color: bool,

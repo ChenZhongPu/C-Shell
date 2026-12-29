@@ -3,20 +3,167 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta name="color-scheme" content="light dark">
     <title>c-shell</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
     <link rel="stylesheet" href="xterm.css">
     <link rel="stylesheet" href="app.css">
     <script defer src="xterm.js"></script>
     <script defer src="addon-fit.js"></script>
+    <script defer src="codemirror.js"></script>
+    <script defer src="notebook.js"></script>
     <script defer src="app.js"></script>
   </head>
   <body
     data-connecting="{{connecting}}"
     data-disconnected="{{disconnected}}"
+    data-i18n="{{i18n}}"
   >
-    <main id="terminal" aria-label="c-shell"></main>
-    <div id="status" role="status">{{connecting}}</div>
+    <header id="topbar">
+      <div class="topbar-left">
+        <span class="brand">
+          <img class="brand-icon" src="favicon.svg" alt="" width="18" height="18">
+          <span class="brand-name">c-shell</span>
+        </span>
+        <nav class="mode-switch" role="tablist" aria-label="Workspace mode">
+          <button
+            id="tab-terminal"
+            class="mode-tab active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="terminal"
+          >{{tab_terminal}}</button>
+          <button
+            id="tab-notebook"
+            class="mode-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="notebook-view"
+          >{{tab_notebook}}</button>
+        </nav>
+      </div>
+      <div id="nb-header-meta" class="topbar-center" hidden>
+        <span id="nb-doc-name" class="doc-name"></span>
+        <span id="nb-dirty-dot" class="dirty-dot" hidden data-tooltip="Unsaved">●</span>
+        <span id="nb-save-state" class="save-state"></span>
+      </div>
+      <div class="topbar-right">
+        <span id="nb-kernel-badge" class="kernel-badge" hidden>
+          <span id="nb-kernel-dot" class="kernel-dot idle"></span>
+          <span id="nb-kernel-text"></span>
+        </span>
+        <div id="status" role="status">{{connecting}}</div>
+      </div>
+    </header>
+
+    <div id="workbench">
+      <main id="terminal" aria-label="c-shell"></main>
+
+      <section id="notebook-view" aria-label="c-shell notebook" hidden>
+        <aside id="nb-sidebar">
+          <div class="sidebar-head">
+            <span id="nb-files-title" class="sidebar-title"></span>
+            <div class="sidebar-actions">
+              <button id="nb-btn-new" class="icon-btn" type="button" data-tooltip="New Notebook" aria-label="New Notebook">+</button>
+              <button id="nb-btn-new-dir" class="icon-btn" type="button" data-tooltip="New Folder" aria-label="New Folder">📁</button>
+              <button id="nb-btn-import" class="icon-btn" type="button" data-tooltip="Import" aria-label="Import">↑</button>
+              <button id="nb-btn-refresh" class="icon-btn" type="button" data-tooltip="Refresh" aria-label="Refresh">↻</button>
+            </div>
+          </div>
+          <div id="nb-breadcrumbs" class="breadcrumbs"></div>
+          <div id="nb-tree" class="file-tree" role="tree"></div>
+          <input id="nb-file-input" type="file" accept=".ipynb,.c,.h,.csh" hidden>
+        </aside>
+
+        <div id="nb-main">
+          <div id="nb-toolbar" class="nb-toolbar">
+            <button id="nb-btn-sidebar" class="tb-btn" type="button" data-tooltip="Files" aria-label="Files">☰</button>
+            <span class="tb-sep"></span>
+            <button id="nb-btn-save" class="tb-btn primary" type="button"></button>
+            <button id="nb-btn-revert" class="tb-btn" type="button"></button>
+            <span class="tb-sep"></span>
+            <button id="nb-btn-add-code" class="tb-btn" type="button"></button>
+            <button id="nb-btn-add-md" class="tb-btn" type="button"></button>
+            <span class="tb-sep"></span>
+            <button id="nb-btn-run" class="tb-btn accent" type="button"></button>
+            <button id="nb-btn-run-all" class="tb-btn" type="button"></button>
+            <button id="nb-btn-stop" class="tb-btn danger" type="button"></button>
+            <button id="nb-btn-restart" class="tb-btn" type="button"></button>
+            <button id="nb-btn-restart-run-all" class="tb-btn" type="button"></button>
+            <button id="nb-btn-clear" class="tb-btn" type="button"></button>
+            <span class="tb-spacer"></span>
+            <button id="nb-btn-export-ipynb" class="tb-btn" type="button"></button>
+            <button id="nb-btn-export-c" class="tb-btn" type="button"></button>
+          </div>
+
+          <div id="nb-hint-banner" class="nb-hint-banner" hidden>
+            <span id="nb-hint-text"></span>
+            <button id="nb-hint-dismiss" class="hint-close" type="button" aria-label="Dismiss">×</button>
+          </div>
+
+          <div id="nb-toast" class="nb-toast" hidden></div>
+
+          <div id="nb-scroll" class="nb-scroll">
+            <div id="nb-empty" class="nb-empty">
+              <h2 id="nb-empty-title"></h2>
+              <p id="nb-empty-hint"></p>
+              <div class="nb-empty-actions">
+                <button id="nb-empty-new" class="tb-btn accent" type="button"></button>
+                <button id="nb-empty-import" class="tb-btn" type="button"></button>
+              </div>
+            </div>
+            <div id="nb-cells" class="nb-cells" hidden></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <footer id="bottombar">
+      <div class="theme-switch" role="radiogroup" aria-label="{{theme_label}}">
+        <button
+          id="theme-system"
+          class="theme-btn active"
+          type="button"
+          role="radio"
+          aria-checked="true"
+          data-theme-choice="system"
+          data-tooltip="{{theme_system_tip}}"
+        ><span class="theme-icon" aria-hidden="true">◐</span><span>{{theme_system}}</span></button>
+        <button
+          id="theme-light"
+          class="theme-btn"
+          type="button"
+          role="radio"
+          aria-checked="false"
+          data-theme-choice="light"
+          data-tooltip="{{theme_light_tip}}"
+        ><span class="theme-icon" aria-hidden="true">☀</span><span>{{theme_light}}</span></button>
+        <button
+          id="theme-dark"
+          class="theme-btn"
+          type="button"
+          role="radio"
+          aria-checked="false"
+          data-theme-choice="dark"
+          data-tooltip="{{theme_dark_tip}}"
+        ><span class="theme-icon" aria-hidden="true">☾</span><span>{{theme_dark}}</span></button>
+      </div>
+    </footer>
+
+    <div id="ui-tooltip" class="ui-tooltip" role="tooltip" hidden></div>
+
+    <div id="nb-conflict-modal" class="modal-backdrop" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="nb-conflict-title">
+        <h3 id="nb-conflict-title"></h3>
+        <p id="nb-conflict-body"></p>
+        <div class="modal-actions">
+          <button id="nb-conflict-reload" class="tb-btn" type="button"></button>
+          <button id="nb-conflict-overwrite" class="tb-btn danger" type="button"></button>
+          <button id="nb-conflict-cancel" class="tb-btn" type="button"></button>
+        </div>
+      </div>
+    </div>
   </body>
 </html>
