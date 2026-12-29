@@ -27,6 +27,8 @@
   ·
   <a href="#usage--commands">Usage</a>
   ·
+  <a href="examples/notebook-tour.ipynb">Notebook Demo</a>
+  ·
   <a href="PERFORMANCE.md">Performance</a>
   ·
   <a href="#architecture--modes">Architecture &amp; Docs</a>
@@ -73,8 +75,11 @@ Out[5]: 1
 - **Rich value & type inspection.** Automatic printing for scalars, strings,
   arrays, structs, and `u8"..."` literals, plus `%type`, `%bits`/`%Bits`,
   `%utf8`/`%utf16`/`%utf32`, `%where`, `%check`, `%time`, and `%timeit`.
-- **Interactive terminal, local browser UI, or batch.** Syntax highlighting,
-  Tab completion, smart multi-line continuation, `--web` local PTY terminal,
+- **Interactive terminal, local browser UI & C Notebooks, or batch.** Syntax
+  highlighting, Tab completion, smart multi-line continuation, `--web` local
+  browser workbench (PTY terminal + Jupyter-compatible `.ipynb` C Notebook with
+  CodeMirror 6, file tree, checkpoints, `.c` export, and Light/Dark/System
+  themes — see **[examples/notebook-tour.ipynb](examples/notebook-tour.ipynb)**),
   `-e` scripting, and piped/redirected input.
 - **Cross-platform capability probing.** Automatically discovers `ftlc` →
   `clang` → `gcc` on Linux, macOS, and Windows by trial compilation rather than
@@ -152,7 +157,7 @@ c-shell --cc clang --std c23         # request compiler and language standard
 c-shell --timeout 30                 # deadline for each compile and program run
 c-shell --lang zh                    # force Chinese UI (use en for English)
 c-shell --resident                   # persistent state via clang-repl (no fallback)
-c-shell --web                        # open a local-only browser terminal
+c-shell --web                        # local browser terminal + C Notebook (auto-uses clang-repl)
 c-shell --web --no-open              # print its local URL without opening it
 c-shell -e 'sizeof(long)'            # evaluate and exit (bare value on stdout)
 c-shell < demo.csh                   # run a multi-line transcript from stdin
@@ -210,6 +215,7 @@ completion, history, `%type`/`%bits`/`%utf8`/`%where`) on top of two backends:
 
 | Document | Contents |
 | --- | --- |
+| **[examples/notebook-tour.ipynb](examples/notebook-tour.ipynb)** | Pre-executed C Notebook tour showcasing expressions, structs/pointers, `%type`, `%bits`, `%utf8`, `%where`, `%timeit`, and `%src` (view directly on GitHub or open in `c-shell --web`) |
 | **[COMMANDS.md](COMMANDS.md)** ([中文](COMMANDS.zh-CN.md)) | Full `%` command reference, continuation, rebinding, completion, and `--web` |
 | **[PERFORMANCE.md](PERFORMANCE.md)** | 0–1000 statement scaling for Replay (FTLC/GCC/Clang) vs. `--resident` (`clang-repl`), cold-start, heavy-loop & strategy-cache benchmarks |
 | **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)** | Replay model, `clang-repl` incremental backend, stdin tape, `_Generic` printing, caching |

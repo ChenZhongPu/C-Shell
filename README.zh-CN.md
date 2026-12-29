@@ -27,6 +27,8 @@
   ·
   <a href="#使用方式与命令">使用方式</a>
   ·
+  <a href="examples/notebook-tour.ipynb">Notebook 示例</a>
+  ·
   <a href="PERFORMANCE.md">性能测试</a>
   ·
   <a href="#架构与运行模式">架构与文档</a>
@@ -72,8 +74,12 @@ Out[5]: 1
 - **丰富的值与类型检查。** 自动打印标量、字符串、数组、结构体和 `u8"..."` 字面量，
   并提供 `%type`、`%bits`/`%Bits`、`%utf8`/`%utf16`/`%utf32`、`%where`、
   `%check`、`%time` 和 `%timeit`。
-- **终端、浏览器与批处理输入。** 支持语法高亮、Tab 补全、智能多行续行、`--web`
-  本机浏览器终端、`-e` 脚本求值以及管道/重定向批处理。
+- **终端、浏览器工作台（含 C Notebook）与批处理。** 支持语法高亮、Tab
+  补全、智能多行续行、`--web` 本机浏览器工作台（内置 PTY 终端与兼容 Jupyter
+  `.ipynb` 的 C Notebook，集成 CodeMirror 6、文件树、检查点、`.c` 导出与
+  Light/Dark/System 主题，可直接预览
+  **[examples/notebook-tour.ipynb](examples/notebook-tour.ipynb)**）、`-e`
+  脚本求值以及管道/重定向批处理。
 - **跨平台能力探测。** 在 Linux、macOS 和 Windows 上按 `ftlc` → `clang` →
   `gcc` 顺序自动探测，通过实际编译验证能力而非猜测文件名。
 
@@ -144,7 +150,7 @@ c-shell --cc clang --std c23         # 指定编译器与语言标准
 c-shell --timeout 30                 # 每次编译或运行的最长秒数
 c-shell --lang zh                    # 强制中文界面（en 为英文）
 c-shell --resident                   # 启用基于 clang-repl 的常驻模式（无回退）
-c-shell --web                        # 在本机打开浏览器终端
+c-shell --web                        # 打开本机浏览器终端与 C Notebook（有 clang-repl 时自动优先使用）
 c-shell --web --no-open              # 只显示本机网址，不自动打开
 c-shell -e 'sizeof(long)'            # 求值后退出（裸值输出到 stdout）
 c-shell < demo.csh                   # 从标准输入批量运行
@@ -201,6 +207,7 @@ c-shell < demo.csh                   # 从标准输入批量运行
 
 | 文档 | 内容 |
 | --- | --- |
+| **[examples/notebook-tour.ipynb](examples/notebook-tour.ipynb)** | 带真实运行输出的 C Notebook 演示，展示表达式、结构体/指针、`%type`、`%bits`、`%utf8`、`%where`、`%timeit` 与 `%src`（可在 GitHub 直接预览或在 `c-shell --web` 中打开运行） |
 | **[COMMANDS.zh-CN.md](COMMANDS.zh-CN.md)**（[English](COMMANDS.md)） | 完整 `%` 命令详解、多行续行、重复声明、补全与 `--web` |
 | **[PERFORMANCE.md](PERFORMANCE.md)** | 重放（FTLC/GCC/Clang）与 `--resident`（`clang-repl`）在 0–1000 条语句下的性能对比、冷启动、重计算循环与策略缓存实测 |
 | **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)** | 重放模型、`clang-repl` 增量常驻后端、stdin tape、`_Generic` 值打印与缓存 |
