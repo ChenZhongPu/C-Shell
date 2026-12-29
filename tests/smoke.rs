@@ -1847,29 +1847,86 @@ fn type_magic_reports_expression_types_without_evaluating_them() {
 fn type_magic_recognizes_named_and_typedef_aggregates() {
     let out = run(&[
         "struct Pair { int x, y; };",
+        "struct Node { int x; struct Node *next; };",
+        "struct Opaque;",
         "union Number { int i; double d; };",
         "typedef struct { int code; } Result;",
         "typedef union Number Numeric;",
+        "int helper(void) { struct Local { int z; }; struct Local l = { 1 }; return l.z; }",
         "struct Pair pair = { 1, 2 };",
+        "struct Node first = { 1, NULL };",
+        "struct Node second = { 2, &first };",
+        "const struct Node *cnode = &first;",
+        "struct Opaque *opaque = NULL;",
         "Numeric number = { 3 };",
         "Result result = { 0 };",
+        "const char *words[] = { \"a\", \"b\" };",
+        "int val = 1; int *vp = &val; int **vpp = &vp;",
         "%type pair",
         "%type number",
         "%type result",
+        "%type second.next",
+        "%type *second.next",
+        "%type &second.next",
+        "%type cnode",
+        "%type opaque",
+        "%type &number",
+        "%type &result",
+        "%type words",
+        "%type vpp",
+        "%type stdout",
+        "%type helper()",
     ]);
     let lines: Vec<_> = out.lines().collect();
-    assert!(
-        lines.contains(&"Struct Pair"),
-        "named struct type missing:\n{out}"
-    );
-    assert!(
-        lines.contains(&"Union Number"),
-        "named union type missing:\n{out}"
-    );
-    assert!(
-        lines.contains(&"Struct Result"),
-        "anonymous typedef name missing:\n{out}"
-    );
+    for expected in [
+        "Struct Pair",
+        "Union Number",
+        "Struct Result",
+        "struct Node *",
+        "Struct Node",
+        "struct Node **",
+        "const struct Node *",
+        "struct Opaque *",
+        "union Number *",
+        "Result *",
+        "const char **",
+        "int **",
+        "FILE *",
+        "int",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "expected type `{expected}` missing:\n{out}"
+        );
+    }
+
+    if clang_repl_available() {
+        let resident_out = resident_stdout(&[
+            "struct Node { int x; struct Node *next; };",
+            "struct Opaque;",
+            "struct Node first = { 1, NULL };",
+            "struct Node second = { 2, &first };",
+            "struct Opaque *op = NULL;",
+            "%type second.next",
+            "%type *second.next",
+            "%type &second.next",
+            "%type op",
+            "%type stdout",
+        ]);
+        let rlines: Vec<_> = resident_out.lines().collect();
+        for expected in [
+            "struct Node *",
+            "Struct Node",
+            "struct Node **",
+            "struct Opaque *",
+            "FILE *",
+        ] {
+            assert!(
+                rlines.contains(&expected),
+                "resident mode missing `{expected}`:\n{resident_out}"
+            );
+        }
+    }
 }
 
 #[test]

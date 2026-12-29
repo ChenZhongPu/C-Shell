@@ -2260,17 +2260,23 @@ pub(crate) fn looks_file_scope(input: &str) -> bool {
     if first == "typedef" || lex::function_definition(input).is_some() {
         return true;
     }
-    // A type definition, as opposed to a variable of that type: hoisting it
-    // keeps the type usable from functions defined later. The two are told
-    // apart by what follows the tag — `struct P {` defines, `struct P p`
-    // declares.
+    // A type definition or forward tag declaration, as opposed to a variable of
+    // that type: hoisting it keeps the type usable from functions and structs
+    // defined later. The two are told apart by what follows the tag —
+    // `struct P {` defines, `struct P;` forward-declares, `struct P p` declares.
     if matches!(first.as_str(), "struct" | "union" | "enum") {
         let after_kw = lex::trim_leading_trivia(&t[first.len()..]);
         let tag: String = after_kw
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
-        if lex::trim_leading_trivia(&after_kw[tag.len()..]).starts_with('{') {
+        let after_tag = lex::trim_leading_trivia(&after_kw[tag.len()..]);
+        if after_tag.starts_with('{')
+            || (matches!(first.as_str(), "struct" | "union")
+                && !tag.is_empty()
+                && after_tag.starts_with(';')
+                && lex::trim_leading_trivia(&after_tag[1..]).is_empty())
+        {
             return true;
         }
         return false;

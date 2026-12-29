@@ -9,7 +9,7 @@
 //! The cost is that side effects replay too. Markers written into the output
 //! streams let the caller show only what the newest input produced.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lex;
 use crate::session::Session;
@@ -583,12 +583,17 @@ static inline void cs_p_unicode(const void *object, size_t actual_width,
 } while (0)
 
 /* C has no general type reflection.  This portable _Generic table reports
-   scalar types and scalar pointers.  The controlling expression is not
-   evaluated; its normal lvalue/array/function conversions still apply. */
+   scalar types, FILE pointers, and 1- and 2-level pointers.  The controlling
+   expression is not evaluated; its normal lvalue/array/function conversions
+   still apply. */
 #define CS_PTR_TYPES(T, N)                                                \
     T *: N " *",                    const T *: "const " N " *",         \
     volatile T *: "volatile " N " *",                                   \
     const volatile T *: "const volatile " N " *"
+
+#define CS_PTR2_TYPES(T, N)                                               \
+    T **: N " **",                  const T **: "const " N " **",        \
+    T *const *: N " *const *",      const T *const *: "const " N " *const *"
 
 #define CS_TYPE_ASSOCIATIONS                                             \
     _Bool: "_Bool",             char: "char",                           \
@@ -614,7 +619,25 @@ static inline void cs_p_unicode(const void *object, size_t actual_width,
     CS_PTR_TYPES(unsigned long long, "unsigned long long"),              \
     CS_PTR_TYPES(float, "float"),                                        \
     CS_PTR_TYPES(double, "double"),                                      \
-    CS_PTR_TYPES(long double, "long double")
+    CS_PTR_TYPES(long double, "long double"),                            \
+    CS_PTR_TYPES(FILE, "FILE"),                                          \
+    CS_PTR2_TYPES(void, "void"),                                         \
+    CS_PTR2_TYPES(_Bool, "_Bool"),                                       \
+    CS_PTR2_TYPES(char, "char"),                                         \
+    CS_PTR2_TYPES(signed char, "signed char"),                           \
+    CS_PTR2_TYPES(unsigned char, "unsigned char"),                       \
+    CS_PTR2_TYPES(short, "short"),                                       \
+    CS_PTR2_TYPES(unsigned short, "unsigned short"),                     \
+    CS_PTR2_TYPES(int, "int"),                                           \
+    CS_PTR2_TYPES(unsigned int, "unsigned int"),                         \
+    CS_PTR2_TYPES(long, "long"),                                         \
+    CS_PTR2_TYPES(unsigned long, "unsigned long"),                       \
+    CS_PTR2_TYPES(long long, "long long"),                               \
+    CS_PTR2_TYPES(unsigned long long, "unsigned long long"),             \
+    CS_PTR2_TYPES(float, "float"),                                       \
+    CS_PTR2_TYPES(double, "double"),                                     \
+    CS_PTR2_TYPES(long double, "long double"),                           \
+    CS_PTR2_TYPES(FILE, "FILE")
 
 #define CS_TYPE_NAME(x) _Generic((x), CS_TYPE_ASSOCIATIONS,              \
     default: "<unrecognized type>")
@@ -1348,12 +1371,18 @@ pub(crate) fn probe_parts(session: &Session, input: &str, probe: &Probe) -> (Str
                 )
             } else {
                 let mut after = String::from("\n    ),\n        CS_TYPE_ASSOCIATIONS,\n");
-                for (ty, category) in aggregates {
-                    let name = ty
-                        .strip_prefix("struct ")
-                        .or_else(|| ty.strip_prefix("union "))
-                        .unwrap_or(&ty);
-                    after.push_str(&format!("        {ty}: \"{category} {name}\",\n"));
+                for agg in aggregates {
+                    let ty = &agg.spelling;
+                    if agg.complete {
+                        let name = ty
+                            .strip_prefix("struct ")
+                            .or_else(|| ty.strip_prefix("union "))
+                            .unwrap_or(ty);
+                        after.push_str(&format!("        {ty}: \"{} {name}\",\n", agg.category));
+                    }
+                    after.push_str(&format!(
+                        "        CS_PTR_TYPES({ty}, \"{ty}\"),\n        CS_PTR2_TYPES({ty}, \"{ty}\"),\n"
+                    ));
                 }
                 after.push_str("        default: \"<unrecognized type>\"));\n");
                 ("    CS_VAL();\n    puts(_Generic((\n".to_string(), after)
@@ -2141,30 +2170,93 @@ enum TypeToken {
     Ident(String),
     LBrace,
     RBrace,
+    LParen,
+    RParen,
     Semi,
+    Star,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BraceKind {
+    Aggregate,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AggregateType {
+    pub(crate) spelling: String,
+    pub(crate) category: &'static str,
+    pub(crate) complete: bool,
 }
 
 /// Collect aggregate types that have a reusable spelling. `_Generic` has no
 /// wildcard for "any struct", so each complete named tag (plus the common
-/// anonymous-typedef form) is added to this query's association list.
-pub(crate) fn aggregate_types(session: &Session, input: &str) -> Vec<(String, &'static str)> {
-    let mut found = BTreeSet::new();
-    for src in session
-        .file_items()
-        .iter()
-        .chain(session.stmts().iter())
-        .map(String::as_str)
-        .chain(std::iter::once(input))
-    {
-        collect_aggregate_types(src, &mut found);
+/// anonymous-typedef form and file-scope forward tags for pointer queries) is
+/// added to this query's association list.
+pub(crate) fn aggregate_types(session: &Session, input: &str) -> Vec<AggregateType> {
+    let mut found = BTreeMap::new();
+    for src in session.file_items().iter().chain(session.stmts().iter()) {
+        collect_aggregate_types(src, true, &mut found);
     }
-    found.into_iter().collect()
+    collect_aggregate_types(input, false, &mut found);
+    found.into_values().collect()
 }
 
-fn collect_aggregate_types(src: &str, found: &mut BTreeSet<(String, &'static str)>) {
+fn record_aggregate(
+    found: &mut BTreeMap<String, AggregateType>,
+    spelling: String,
+    category: &'static str,
+    complete: bool,
+) {
+    found
+        .entry(spelling.clone())
+        .and_modify(|entry| {
+            entry.complete |= complete;
+        })
+        .or_insert(AggregateType {
+            spelling,
+            category,
+            complete,
+        });
+}
+
+fn collect_aggregate_types(
+    src: &str,
+    allow_forward: bool,
+    found: &mut BTreeMap<String, AggregateType>,
+) {
     let tokens = type_tokens(src);
+    let mut brace_stack: Vec<BraceKind> = Vec::new();
+    let mut aggregate_braces: BTreeSet<usize> = BTreeSet::new();
+    let mut paren_depth = 0usize;
+
     for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TypeToken::LParen => {
+                paren_depth += 1;
+                continue;
+            }
+            TypeToken::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                continue;
+            }
+            TypeToken::LBrace => {
+                let kind = if aggregate_braces.contains(&i) {
+                    BraceKind::Aggregate
+                } else {
+                    BraceKind::Other
+                };
+                brace_stack.push(kind);
+                continue;
+            }
+            TypeToken::RBrace => {
+                brace_stack.pop();
+                continue;
+            }
+            _ => {}
+        }
+
         let TypeToken::Ident(keyword) = token else {
             continue;
         };
@@ -2174,12 +2266,52 @@ fn collect_aggregate_types(src: &str, found: &mut BTreeSet<(String, &'static str
             _ => continue,
         };
 
+        // Mark struct/union body braces even inside functions so nested brace
+        // tracking stays accurate.
+        if let (Some(TypeToken::Ident(_)), Some(TypeToken::LBrace)) =
+            (tokens.get(i + 1), tokens.get(i + 2))
+        {
+            aggregate_braces.insert(i + 2);
+        } else if tokens.get(i + 1) == Some(&TypeToken::LBrace) {
+            aggregate_braces.insert(i + 1);
+        }
+
+        // Only collect tags visible outside function/statement blocks and
+        // parameter lists (in C, tags defined directly inside struct/union
+        // bodies are hoisted into the enclosing scope).
+        let visible = paren_depth == 0 && brace_stack.iter().all(|k| *k == BraceKind::Aggregate);
+        if !visible {
+            continue;
+        }
+
         // `struct Tag { ... }`: the tag is complete and can legally appear as
-        // a generic association type. Mere forward declarations are skipped.
+        // both a value and pointer association in `_Generic`.
         if let (Some(TypeToken::Ident(name)), Some(TypeToken::LBrace)) =
             (tokens.get(i + 1), tokens.get(i + 2))
         {
-            found.insert((format!("{keyword} {name}"), category));
+            record_aggregate(found, format!("{keyword} {name}"), category, true);
+            continue;
+        }
+
+        let preceded_by_typedef = i
+            .checked_sub(1)
+            .and_then(|j| tokens.get(j))
+            .is_some_and(|t| matches!(t, TypeToken::Ident(word) if word == "typedef"));
+
+        // File-scope forward declarations (`struct Tag;`, `typedef struct Tag Alias;`,
+        // `typedef struct Tag *Alias;`) are incomplete, so only pointer types
+        // (`struct Tag *`, `struct Tag **`) may be emitted in `_Generic`.
+        if allow_forward
+            && brace_stack.is_empty()
+            && let Some(TypeToken::Ident(name)) = tokens.get(i + 1)
+            && (tokens.get(i + 2) == Some(&TypeToken::Semi)
+                || (preceded_by_typedef
+                    && matches!(
+                        tokens.get(i + 2),
+                        Some(TypeToken::Ident(_) | TypeToken::Star)
+                    )))
+        {
+            record_aggregate(found, format!("{keyword} {name}"), category, false);
             continue;
         }
 
@@ -2187,10 +2319,6 @@ fn collect_aggregate_types(src: &str, found: &mut BTreeSet<(String, &'static str
         // but this simple and overwhelmingly common typedef gives us a stable
         // spelling. More elaborate multi-declarator typedefs are left unknown
         // rather than guessed incorrectly.
-        let preceded_by_typedef = i
-            .checked_sub(1)
-            .and_then(|j| tokens.get(j))
-            .is_some_and(|t| matches!(t, TypeToken::Ident(word) if word == "typedef"));
         if !preceded_by_typedef || tokens.get(i + 1) != Some(&TypeToken::LBrace) {
             continue;
         }
@@ -2213,7 +2341,7 @@ fn collect_aggregate_types(src: &str, found: &mut BTreeSet<(String, &'static str
         if let (Some(TypeToken::Ident(alias)), Some(TypeToken::Semi)) =
             (tokens.get(close + 1), tokens.get(close + 2))
         {
-            found.insert((alias.clone(), category));
+            record_aggregate(found, alias.clone(), category, true);
         }
     }
 }
@@ -2223,11 +2351,48 @@ fn type_tokens(src: &str) -> Vec<TypeToken> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut at_line_start = true;
+    let mut in_preproc = false;
     while i < b.len() {
-        if !sc.code[i] {
+        if in_preproc {
+            if b[i] == b'\\' && b.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'\\' && b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            if b[i] == b'\n' {
+                in_preproc = false;
+                at_line_start = true;
+            }
             i += 1;
             continue;
         }
+        if !sc.code[i] {
+            if b[i] == b'\n' {
+                at_line_start = true;
+            }
+            i += 1;
+            continue;
+        }
+        if at_line_start && b[i] == b'#' {
+            in_preproc = true;
+            at_line_start = false;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'\n' {
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        at_line_start = false;
         if b[i] == b'_' || b[i].is_ascii_alphabetic() {
             let start = i;
             i += 1;
@@ -2240,9 +2405,11 @@ fn type_tokens(src: &str) -> Vec<TypeToken> {
         match b[i] {
             b'{' => out.push(TypeToken::LBrace),
             b'}' => out.push(TypeToken::RBrace),
+            b'(' => out.push(TypeToken::LParen),
+            b')' => out.push(TypeToken::RParen),
             b';' => out.push(TypeToken::Semi),
-            c if !c.is_ascii_whitespace() => out.push(TypeToken::Other),
-            _ => {}
+            b'*' => out.push(TypeToken::Star),
+            _ => out.push(TypeToken::Other),
         }
         i += 1;
     }
@@ -2278,31 +2445,94 @@ mod tests {
 
     #[test]
     fn finds_reusable_struct_and_union_type_spellings() {
-        let mut found = BTreeSet::new();
+        let mut found = BTreeMap::new();
         collect_aggregate_types(
             "struct Point { int x; int y; };\n\
              union Value { int i; double d; };\n\
              typedef struct { int code; } Result;\n\
              typedef union { int code; } *ResultPtr;\n\
              struct Forward; struct Forward *ptr;\n\
+             struct Outer { struct Inner { int z; } in; };\n\
+             void helper(struct Param *p) { struct Local { int a; }; (void)p; }\n\
+             #define MAKE_STRUCT(T) struct T { int m; };\n\
              /* union Fake { int no; }; */",
+            true,
             &mut found,
         );
-        assert!(found.contains(&("struct Point".into(), "Struct")));
-        assert!(found.contains(&("union Value".into(), "Union")));
-        assert!(found.contains(&("Result".into(), "Struct")));
-        assert!(!found.iter().any(|(ty, _)| ty.contains("ResultPtr")));
-        assert!(!found.iter().any(|(ty, _)| ty.contains("Forward")));
-        assert!(!found.iter().any(|(ty, _)| ty.contains("Fake")));
+        assert_eq!(
+            found.get("struct Point"),
+            Some(&AggregateType {
+                spelling: "struct Point".into(),
+                category: "Struct",
+                complete: true,
+            })
+        );
+        assert_eq!(
+            found.get("union Value"),
+            Some(&AggregateType {
+                spelling: "union Value".into(),
+                category: "Union",
+                complete: true,
+            })
+        );
+        assert_eq!(
+            found.get("Result"),
+            Some(&AggregateType {
+                spelling: "Result".into(),
+                category: "Struct",
+                complete: true,
+            })
+        );
+        assert_eq!(
+            found.get("struct Inner"),
+            Some(&AggregateType {
+                spelling: "struct Inner".into(),
+                category: "Struct",
+                complete: true,
+            })
+        );
+        assert_eq!(
+            found.get("struct Forward"),
+            Some(&AggregateType {
+                spelling: "struct Forward".into(),
+                category: "Struct",
+                complete: false,
+            })
+        );
+        assert!(!found.keys().any(|ty| ty.contains("ResultPtr")));
+        assert!(!found.keys().any(|ty| ty.contains("Local")));
+        assert!(!found.keys().any(|ty| ty.contains("Param")));
+        assert!(!found.keys().any(|ty| ty.contains("Fake")));
+        assert!(!found.keys().any(|ty| ty == "struct T"));
     }
 
     #[test]
     fn type_probe_adds_session_aggregate_associations() {
         let mut session = Session::default();
         session.commit("struct Pair { int x, y; };", Slot::FileScope);
+        session.commit("struct Forward;", Slot::FileScope);
         session.commit("struct Pair pair = { 1, 2 };", Slot::Stmt);
         let program = build_type_probe(&session, "pair");
         assert!(program.src.contains("struct Pair: \"Struct Pair\""));
+        assert!(
+            program
+                .src
+                .contains("CS_PTR_TYPES(struct Pair, \"struct Pair\")")
+        );
+        assert!(
+            program
+                .src
+                .contains("CS_PTR2_TYPES(struct Pair, \"struct Pair\")")
+        );
+        assert!(
+            !program.src.contains("struct Forward: \"Struct Forward\""),
+            "incomplete forward tag must not emit a value association"
+        );
+        assert!(
+            program
+                .src
+                .contains("CS_PTR_TYPES(struct Forward, \"struct Forward\")")
+        );
     }
 
     #[test]
