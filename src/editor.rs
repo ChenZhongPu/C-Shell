@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crossterm::event::{Event, KeyEvent};
 use nu_ansi_term::{Color as NuColor, Style as NuStyle};
 use reedline::{
-    Completer, EditCommand, EditMode, Editor, Emacs, Highlighter, KeyCode, KeyModifiers, Menu,
-    MenuEvent, Painter, Prompt, PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus,
-    ReedlineEvent, ReedlineRawEvent, Span, StyledText, Suggestion, ValidationResult, Validator,
+    Completer, CompletionResult, EditCommand, EditMode, Editor, Emacs, Highlighter, KeyCode,
+    KeyModifiers, Menu, MenuEvent, MenuPlacement, MenuSettings, Painter, Prompt, PromptEditMode,
+    PromptHistorySearch, PromptHistorySearchStatus, ReedlineEvent, ReedlineRawEvent, Span,
+    StyledText, Suggestion, ValidationResult, Validator,
 };
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{HighlightState, Theme, ThemeSet};
@@ -1539,9 +1540,17 @@ impl<M: Menu> TrackingMenu<M> {
         active.store(inner.is_active(), Ordering::Relaxed);
         Self { inner, active }
     }
+
+    fn sync_active(&self) {
+        self.active.store(self.inner.is_active(), Ordering::Relaxed);
+    }
 }
 
 impl<M: Menu> Menu for TrackingMenu<M> {
+    fn settings(&self) -> &MenuSettings {
+        self.inner.settings()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -1554,9 +1563,34 @@ impl<M: Menu> Menu for TrackingMenu<M> {
         self.inner.is_active()
     }
 
+    fn set_active(&mut self, active: bool) {
+        self.inner.set_active(active);
+        self.sync_active();
+    }
+
+    fn clear_input(&mut self) {
+        self.inner.clear_input();
+        self.sync_active();
+    }
+
+    fn on_activate(&mut self) {
+        self.inner.on_activate();
+        self.sync_active();
+    }
+
+    fn on_deactivate(&mut self) {
+        self.inner.on_deactivate();
+        self.sync_active();
+    }
+
+    fn handle_menu_event(&mut self, event: &MenuEvent) {
+        self.inner.handle_menu_event(event);
+        self.sync_active();
+    }
+
     fn menu_event(&mut self, event: MenuEvent) {
         self.inner.menu_event(event);
-        self.active.store(self.inner.is_active(), Ordering::Relaxed);
+        self.sync_active();
     }
 
     fn can_quick_complete(&self) -> bool {
@@ -1569,12 +1603,26 @@ impl<M: Menu> Menu for TrackingMenu<M> {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
-        self.inner
-            .can_partially_complete(values_updated, editor, completer)
+        let result = self
+            .inner
+            .can_partially_complete(values_updated, editor, completer);
+        self.sync_active();
+        result
     }
 
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         self.inner.update_values(editor, completer);
+        self.sync_active();
+    }
+
+    fn reset_position(&mut self) {
+        self.inner.reset_position();
+        self.sync_active();
+    }
+
+    fn reload(&mut self, updated: bool, editor: &mut Editor, completer: &mut dyn Completer) {
+        self.inner.reload(updated, editor, completer);
+        self.sync_active();
     }
 
     fn update_working_details(
@@ -1585,6 +1633,7 @@ impl<M: Menu> Menu for TrackingMenu<M> {
     ) {
         self.inner
             .update_working_details(editor, completer, painter);
+        self.sync_active();
     }
 
     fn replace_in_buffer(&self, editor: &mut Editor) {
@@ -1607,9 +1656,41 @@ impl<M: Menu> Menu for TrackingMenu<M> {
         self.inner.get_values()
     }
 
+    fn results_are_provisional(&self) -> bool {
+        self.inner.results_are_provisional()
+    }
+
+    fn is_awaiting_first_answer(&self) -> bool {
+        self.inner.is_awaiting_first_answer()
+    }
+
+    fn is_visible(&self) -> bool {
+        self.inner.is_visible()
+    }
+
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.inner.set_cursor_pos(pos);
-        self.active.store(self.inner.is_active(), Ordering::Relaxed);
+        self.sync_active();
+    }
+
+    fn placement(&self, use_ansi_coloring: bool) -> MenuPlacement {
+        self.inner.placement(use_ansi_coloring)
+    }
+
+    fn selection_at(
+        &self,
+        column: u16,
+        menu_row: u16,
+        terminal_columns: u16,
+        available_lines: u16,
+    ) -> Option<usize> {
+        self.inner
+            .selection_at(column, menu_row, terminal_columns, available_lines)
+    }
+
+    fn set_selection(&mut self, index: usize) {
+        self.inner.set_selection(index);
+        self.sync_active();
     }
 }
 
@@ -1952,17 +2033,19 @@ impl EditMode for CEditMode {
 }
 
 impl Completer for CCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let idents = self.idents.lock().expect("ident vocabulary");
         let (start, candidates) = completion_candidates(line, pos, &idents);
-        candidates
-            .into_iter()
-            .map(|value| Suggestion {
-                value,
-                span: Span::new(start, pos),
-                ..Suggestion::default()
-            })
-            .collect()
+        CompletionResult::fresh(
+            candidates
+                .into_iter()
+                .map(|value| Suggestion {
+                    value,
+                    span: Span::new(start, pos),
+                    ..Suggestion::default()
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 }
 
@@ -2197,7 +2280,8 @@ mod tests {
     #[test]
     fn completer_maps_candidates_to_reedline_spans() {
         let mut completer = CCompleter::new(Arc::new(Mutex::new(vec!["siz_total".to_string()])));
-        let suggestions = completer.complete("x = siz", 7);
+        let result = completer.complete("x = siz", 7);
+        let suggestions = result.suggestions();
         assert_eq!(
             suggestions.iter().map(|s| &s.value).collect::<Vec<_>>(),
             ["siz_total", "size_t", "sizeof"]
@@ -2399,6 +2483,10 @@ mod tests {
         menu.menu_event(MenuEvent::Activate(false));
         assert!(active.load(Ordering::Relaxed));
         menu.menu_event(MenuEvent::Deactivate);
+        assert!(!active.load(Ordering::Relaxed));
+        menu.set_active(true);
+        assert!(active.load(Ordering::Relaxed));
+        menu.set_active(false);
         assert!(!active.load(Ordering::Relaxed));
     }
 

@@ -4530,6 +4530,27 @@ exec "$C_SHELL_REAL_CC" "$@"
 #[cfg(unix)]
 #[test]
 fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
+    // Strip ANSI CSI control sequences (e.g. reedline synchronized-update /
+    // clear-to-EOL escapes) and CR while preserving all spaces and newlines.
+    let plain_terminal_text = |bytes: &[u8]| {
+        let s = String::from_utf8_lossy(bytes);
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else if ch != '\r' {
+                out.push(ch);
+            }
+        }
+        out
+    };
+
     let mut command = Command::new(env!("CARGO_BIN_EXE_c-shell"));
     command.env("CC", test_compiler());
     let mut terminal = WebTerminal::start(&mut command);
@@ -4540,10 +4561,10 @@ fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
     terminal.send(b"int add(int a, int b) {\rreturn a + b;\r}\r");
     terminal.until(start, "(added at file scope)");
     terminal.prompt(start, 2);
-    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    let rendered = plain_terminal_text(&terminal.transcript[start..]);
     assert!(
         rendered.contains("In [1]: int add(int a, int b) {\n          return a + b;\n        }"),
-        "closing brace did not align under `int`:\n{rendered}"
+        "closing brace did not align under `int`:\n{rendered:?}"
     );
     let start = terminal.evaluate("add(20, 22)", "Out[2]: 42");
     terminal.prompt(start, 3);
@@ -4555,12 +4576,12 @@ fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
     );
     terminal.until(start, "(added at file scope)");
     terminal.prompt(start, 4);
-    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    let rendered = plain_terminal_text(&terminal.transcript[start..]);
     assert!(
         rendered.contains(
             "In [3]: int sw(int x) {\n          switch (x) {\n            case 1:\n              return 10;\n            case 2:\n              return 20;\n            default:\n              return 0;\n          }\n        }"
         ),
-        "switch/case alignment mismatch:\n{rendered}"
+        "switch/case alignment mismatch:\n{rendered:?}"
     );
     let start = terminal.evaluate("sw(2)", "Out[4]: 20");
     terminal.prompt(start, 5);
@@ -4570,12 +4591,12 @@ fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
     terminal.send(b"int sign(int x)\r{\rif (x > 0)\rreturn 1;\r  else\rreturn -1;\r}\r");
     terminal.until(start, "(added at file scope)");
     terminal.prompt(start, 6);
-    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    let rendered = plain_terminal_text(&terminal.transcript[start..]);
     assert!(
         rendered.contains(
             "In [5]: int sign(int x)\n        {\n          if (x > 0)\n            return 1;\n          else\n            return -1;\n        }"
         ),
-        "Allman brace or else alignment mismatch:\n{rendered}"
+        "Allman brace or else alignment mismatch:\n{rendered:?}"
     );
     let start = terminal.evaluate("sign(-5)", "Out[6]: -1");
     terminal.prompt(start, 7);
@@ -4586,11 +4607,29 @@ fn interactive_terminal_auto_aligns_braces_switch_cases_and_else() {
     terminal.send(b"\x1b[200~int pasted(int x) {\r    return x + 1; }\x1b[201~\r");
     terminal.until(start, "(added at file scope)");
     terminal.prompt(start, 8);
-    let rendered = String::from_utf8_lossy(&terminal.transcript[start..]).replace("\r\n", "\n");
+    let rendered = plain_terminal_text(&terminal.transcript[start..]);
     assert!(
         rendered.contains("In [7]: int pasted(int x) {\n            return x + 1; }"),
-        "bracketed paste altered indentation or braces:\n{rendered}"
+        "bracketed paste altered indentation or braces:\n{rendered:?}"
     );
     let start = terminal.evaluate("pasted(41)", "Out[8]: 42");
     terminal.prompt(start, 9);
+
+    // 5. Tab completion opens TrackingMenu<IdeMenu>, Enter accepts the first
+    //    match (CEditMode yields Enter while the menu is active), and a second
+    //    Enter evaluates the completed expression.
+    let start = terminal.transcript.len();
+    terminal.send(b"int my_alpha = 7;\r");
+    terminal.prompt(start, 10);
+    let start = terminal.transcript.len();
+    terminal.send(b"int my_apricot = 3;\r");
+    terminal.prompt(start, 11);
+    let start = terminal.transcript.len();
+    terminal.send(b"my_a\t");
+    terminal.until(start, "my_apricot");
+    terminal.send(b"\r");
+    terminal.until(start, "my_alpha");
+    terminal.send(b"\r");
+    terminal.until(start, "Out[11]: 7");
+    terminal.prompt(start, 12);
 }

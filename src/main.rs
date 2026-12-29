@@ -412,7 +412,7 @@ fn main() -> Result<std::process::ExitCode> {
         }
         let line = match rl.read_line(&prompt)? {
             Signal::Success(l) => l,
-            Signal::CtrlC => continue,
+            Signal::CtrlC(_) => continue,
             Signal::CtrlD => break,
             _ => continue,
         };
