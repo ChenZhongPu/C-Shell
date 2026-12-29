@@ -13,7 +13,9 @@ use crate::editor;
 use crate::eval::{Eval, Evaluator};
 use crate::i18n::Language;
 use crate::magic;
-use crate::notebook::format::{output_error, output_execute_result, output_notice, output_stream};
+use crate::notebook::format::{
+    output_code_source, output_error, output_execute_result, output_notice, output_stream,
+};
 use crate::notebook::split::{ChunkKind, remap_chunk_diagnostics, split_cell};
 use crate::proc;
 use crate::session::Session;
@@ -260,6 +262,9 @@ fn flush_sink(
     }
     if !sink.stdout.is_empty() {
         outputs.push(output_stream("stdout", &sink.stdout));
+    }
+    for (lang, code) in &sink.sources {
+        outputs.push(output_code_source(lang, code));
     }
     if !sink.stderr.is_empty() {
         outputs.push(output_stream("stderr", &sink.stderr));

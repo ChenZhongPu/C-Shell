@@ -22,6 +22,7 @@ pub(crate) trait OutputSink {
     fn value_line(&mut self, counter: usize, value: &str);
     fn probe_value_line(&mut self, value: &str);
     fn plain_diagnostic_line(&mut self, text: &str);
+    fn code_source(&mut self, lang: &str, code: &str);
     fn clear_screen(&mut self);
 }
 
@@ -89,6 +90,14 @@ impl OutputSink for TerminalSink<'_> {
         self.style.diagnostic(text);
     }
 
+    fn code_source(&mut self, lang: &str, code: &str) {
+        if self.ui.color && lang == "c" {
+            println!("{}", crate::editor::highlight_c_ansi(code));
+        } else {
+            println!("{code}");
+        }
+    }
+
     fn clear_screen(&mut self) {
         // ANSI erase-display + cursor-home. This is terminal control, not
         // color styling, so --no-color deliberately does not disable it.
@@ -106,6 +115,7 @@ pub(crate) struct BufferSink {
     pub(crate) errors: Vec<String>,
     pub(crate) notes: Vec<String>,
     pub(crate) value: Option<String>,
+    pub(crate) sources: Vec<(String, String)>,
 }
 
 impl OutputSink for BufferSink {
@@ -158,6 +168,10 @@ impl OutputSink for BufferSink {
         } else {
             self.warnings.push(text.to_string());
         }
+    }
+
+    fn code_source(&mut self, lang: &str, code: &str) {
+        self.sources.push((lang.to_string(), code.to_string()));
     }
 
     fn clear_screen(&mut self) {}

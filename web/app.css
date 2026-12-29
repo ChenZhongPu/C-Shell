@@ -745,6 +745,7 @@ body {
 .nb-scroll {
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 18px 20px 80px;
 }
 
@@ -1010,6 +1011,34 @@ body {
 
 .out-stderr {
   color: var(--err-text);
+}
+
+.out-source {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-code-block);
+  overflow: hidden;
+}
+
+.out-source .cm-editor {
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 13px;
+  outline: none;
+}
+
+.out-source .cm-scroller {
+  font-family: var(--mono);
+  line-height: 1.5;
+  padding: 6px 0;
+  max-height: 480px;
+  overflow: auto;
+}
+
+.out-source .cm-gutters {
+  background: transparent;
+  border-right: 1px solid var(--border-subtle);
+  color: var(--text-muted);
 }
 
 .out-result {

@@ -293,6 +293,22 @@ pub(crate) fn output_notice(kind: &str, text: &str) -> Value {
     })
 }
 
+pub(crate) fn output_code_source(lang: &str, code: &str) -> Value {
+    json!({
+        "output_type": "display_data",
+        "data": {
+            "text/plain": split_nbformat_lines(code),
+            "text/x-csrc": split_nbformat_lines(code),
+        },
+        "metadata": {
+            "c_shell": {
+                "kind": "source",
+                "language": lang
+            }
+        }
+    })
+}
+
 /// Assemble a standalone, compilable `.c` program from all code cells in a
 /// notebook. Top-level `#include`/`#define`/type/function items go at file
 /// scope; statements and expressions go inside `main(void)`.

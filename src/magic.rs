@@ -476,14 +476,17 @@ pub(crate) fn handle_with_sink(
 
         "header" | "headers" => {
             sink.stdout_line(&ui.dim(&ui.text("headers-intro")));
-            sink.stdout_raw(codegen::HEADERS);
+            sink.code_source("c", codegen::HEADERS.trim_end_matches('\n'));
         }
 
         "src" => match rest.as_slice() {
-            [] => sink.stdout_line(&format_c(&codegen::build_user_view(session))),
+            [] => sink.code_source(
+                "c",
+                format_c(&codegen::build_user_view(session)).trim_end_matches('\n'),
+            ),
             [flag] if *flag == "--raw" => {
                 let prog = codegen::build(session, "", Slot::Stmt);
-                sink.stdout_line(&format_c(&prog.src));
+                sink.code_source("c", format_c(&prog.src).trim_end_matches('\n'));
             }
             _ => {
                 sink.error_line(&ui.text("src-usage"));

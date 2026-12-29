@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crossterm::event::{Event, KeyEvent};
 use nu_ansi_term::{Color as NuColor, Style as NuStyle};
@@ -123,12 +123,82 @@ const C_WORDS: &[&str] = &[
     "fprintf",
 ];
 
-/// Syntax highlighting for the edit buffer. Holds syntect's loaded sets so
-/// they are not rebuilt on every keystroke.
-pub struct CHighlighter {
+struct CSyntaxAssets {
     syntaxes: SyntaxSet,
     syntax: SyntaxReference,
     theme: Theme,
+}
+
+fn c_syntax_assets() -> &'static CSyntaxAssets {
+    static ASSETS: OnceLock<CSyntaxAssets> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        // Loaded once per process: syntect's default sets are expensive enough
+        // that rebuilding them per keystroke or per `%src` would add visible lag.
+        let syntaxes = SyntaxSet::load_defaults_newlines();
+        let syntax = syntaxes
+            .find_syntax_by_extension("c")
+            .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
+            .clone();
+        let theme = ThemeSet::load_defaults().themes["base16-ocean.dark"].clone();
+        CSyntaxAssets {
+            syntaxes,
+            syntax,
+            theme,
+        }
+    })
+}
+
+/// Highlight C source code with ANSI truecolor escapes for terminal output
+/// (used by `%src` and `%headers` when color is enabled). Plain identifiers,
+/// punctuation, and whitespace inherit the terminal's default foreground so
+/// output stays legible on both dark and light terminal backgrounds.
+pub(crate) fn highlight_c_ansi(code: &str) -> String {
+    let assets = c_syntax_assets();
+    let default_fg = assets.theme.settings.foreground;
+    let mut h = HighlightLines::new(&assets.syntax, &assets.theme);
+    let mut out = String::with_capacity(code.len() + code.len() / 2);
+
+    for physical in code.split_inclusive('\n') {
+        match h.highlight_line(physical, &assets.syntaxes) {
+            Ok(ranges) => {
+                for (syn, text) in ranges {
+                    let (body, trail) = if let Some(stripped) = text.strip_suffix("\r\n") {
+                        (stripped, "\r\n")
+                    } else if let Some(stripped) = text.strip_suffix('\n') {
+                        (stripped, "\n")
+                    } else {
+                        (text, "")
+                    };
+                    let is_bracket_or_punct = body
+                        .chars()
+                        .any(|ch| matches!(ch, '{' | '}' | '(' | ')' | '[' | ']' | ';' | ','));
+                    let c = syn.foreground;
+                    if body.is_empty()
+                        || body.chars().all(char::is_whitespace)
+                        || is_bracket_or_punct
+                        || default_fg == Some(c)
+                    {
+                        out.push_str(text);
+                    } else {
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            out,
+                            "\x1b[38;2;{};{};{}m{body}\x1b[0m{trail}",
+                            c.r, c.g, c.b
+                        );
+                    }
+                }
+            }
+            Err(_) => out.push_str(physical),
+        }
+    }
+    out
+}
+
+/// Syntax highlighting for the edit buffer. Shares syntect's loaded sets so
+/// they are not rebuilt on every keystroke.
+pub struct CHighlighter {
+    assets: &'static CSyntaxAssets,
     color: bool,
     /// Shared edit-buffer snapshot, updated on every repaint so that
     /// [`CEditMode`] can read both the text and cursor position.
@@ -151,18 +221,8 @@ struct HighlightedLine {
 
 impl CHighlighter {
     pub fn new(color: bool, state: Arc<Mutex<EditState>>) -> Self {
-        // Loaded once: syntect's default sets are expensive enough that
-        // rebuilding them per keystroke would be visible as input lag.
-        let syntaxes = SyntaxSet::load_defaults_newlines();
-        let syntax = syntaxes
-            .find_syntax_by_extension("c")
-            .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
-            .clone();
-        let theme = ThemeSet::load_defaults().themes["base16-ocean.dark"].clone();
         CHighlighter {
-            syntaxes,
-            syntax,
-            theme,
+            assets: c_syntax_assets(),
             color,
             state,
             cache: Mutex::new(HighlightCache::default()),
@@ -476,14 +536,14 @@ impl Highlighter for CHighlighter {
         for physical in lines.into_iter().skip(unchanged) {
             let mut h = match cache.lines.last() {
                 Some(previous) => HighlightLines::from_state(
-                    &self.theme,
+                    &self.assets.theme,
                     previous.state.0.clone(),
                     previous.state.1.clone(),
                 ),
-                None => HighlightLines::new(&self.syntax, &self.theme),
+                None => HighlightLines::new(&self.assets.syntax, &self.assets.theme),
             };
             let mut rendered = StyledText::new();
-            match h.highlight_line(physical, &self.syntaxes) {
+            match h.highlight_line(physical, &self.assets.syntaxes) {
                 Ok(ranges) => {
                     for (syn, text) in ranges {
                         let c = syn.foreground;
@@ -2927,5 +2987,31 @@ mod tests {
         let paste_ev = ReedlineRawEvent::try_from(Event::Paste(pasted.to_string())).unwrap();
         let _ = mode.parse_event(paste_ev);
         assert_eq!(state.lock().unwrap().buffer, pasted);
+    }
+
+    #[test]
+    fn highlight_c_ansi_colors_tokens_and_preserves_plain_text() {
+        let source = "#include <stdio.h>\nint main(void) {\n    puts(\"hi\");\n    return 42;\n}";
+        let colored = highlight_c_ansi(source);
+        assert!(
+            colored.contains("\x1b[38;2;"),
+            "expected ANSI color escapes in highlighted C source:\n{colored:?}"
+        );
+        // Stripping ANSI SGR sequences must recover the exact original source.
+        let mut stripped = String::new();
+        let mut chars = colored.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                stripped.push(ch);
+            }
+        }
+        assert_eq!(stripped, source);
     }
 }

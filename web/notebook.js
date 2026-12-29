@@ -38,6 +38,7 @@
   const elHintText = document.getElementById("nb-hint-text");
   const btnHintDismiss = document.getElementById("nb-hint-dismiss");
   const elToast = document.getElementById("nb-toast");
+  const elScroll = document.getElementById("nb-scroll");
   const elEmpty = document.getElementById("nb-empty");
   const elEmptyTitle = document.getElementById("nb-empty-title");
   const elEmptyHint = document.getElementById("nb-empty-hint");
@@ -89,6 +90,7 @@
     kernelStatus: null,
     editingMarkdown: new Set(),
     editors: new Map(), // cellId -> EditorView
+    outputEditors: new Map(), // cellId -> EditorView[]
     durations: new Map(), // cellId -> ms
     autosaveTimer: null,
     pendingSaveCheckpoint: true,
@@ -577,7 +579,7 @@
     state.runningIndex = -1;
     state.editingMarkdown.clear();
     state.durations.clear();
-    renderCells();
+    renderCells({ preserveScroll: false });
     renderTree();
     updateHeaderAndToolbar();
   }
@@ -651,7 +653,7 @@
         state.dirty = false;
         state.mtimeMs = null;
         state.checkpointMtimeMs = null;
-        renderCells();
+        renderCells({ preserveScroll: false });
         updateHeaderAndToolbar();
       }
       await refreshTree();
@@ -962,8 +964,8 @@
     }
     state.selectedIndex = idx;
     markDirty();
-    renderCells();
-    focusCell(idx);
+    renderCells({ revealIndex: idx });
+    focusCell(idx, { scrollIntoView: true });
   }
 
   function deleteCell(index) {
@@ -1029,8 +1031,26 @@
       state.editingMarkdown.delete(cell.id);
     }
     markDirty();
-    renderCells();
-    focusCell(index);
+    renderCells({ revealIndex: index });
+    focusCell(index, { scrollIntoView: true });
+  }
+
+  function ensureCellVisible(index) {
+    if (!elScroll) {
+      return;
+    }
+    const card = elCells.children[index];
+    if (!card) {
+      return;
+    }
+    const scRect = elScroll.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const pad = 16;
+    if (cardRect.top < scRect.top + pad) {
+      elScroll.scrollTop -= scRect.top + pad - cardRect.top;
+    } else if (cardRect.bottom > scRect.bottom - pad) {
+      elScroll.scrollTop += cardRect.bottom - (scRect.bottom - pad);
+    }
   }
 
   function selectCell(index, shouldFocus = false) {
@@ -1043,18 +1063,26 @@
       node.classList.toggle("selected", idx === index);
     });
     if (shouldFocus) {
-      focusCell(index);
+      focusCell(index, { scrollIntoView: true });
     }
   }
 
-  function focusCell(index) {
+  function focusCell(index, { scrollIntoView = false } = {}) {
     if (!state.notebook || index < 0 || index >= state.notebook.cells.length) {
       return;
     }
     const cell = state.notebook.cells[index];
     const view = state.editors.get(cell.id);
     if (view) {
-      view.focus();
+      if (view.contentDOM && typeof view.contentDOM.focus === "function") {
+        view.contentDOM.focus({ preventScroll: true });
+      } else {
+        view.focus();
+      }
+      if (scrollIntoView) {
+        ensureCellVisible(index);
+        requestAnimationFrame(() => ensureCellVisible(index));
+      }
     }
   }
 
@@ -1090,11 +1118,49 @@
     }
   }
 
+  function destroyOutputEditorsFor(cellId) {
+    const views = state.outputEditors.get(cellId);
+    if (!views) {
+      return;
+    }
+    for (const view of views) {
+      view.destroy();
+    }
+    state.outputEditors.delete(cellId);
+  }
+
   function destroyAllEditors() {
     for (const view of state.editors.values()) {
       view.destroy();
     }
     state.editors.clear();
+    for (const views of state.outputEditors.values()) {
+      for (const view of views) {
+        view.destroy();
+      }
+    }
+    state.outputEditors.clear();
+  }
+
+  function mountReadOnlyCodeView(host, cellId, code) {
+    const activeTheme = state.theme || currentResolvedTheme();
+    const view = new CM.EditorView({
+      state: CM.EditorState.create({
+        doc: code,
+        extensions: [
+          CM.EditorState.readOnly.of(true),
+          CM.EditorView.editable.of(false),
+          CM.lineNumbers(),
+          CM.cpp(),
+          cmHighlightCompartment.of(cmHighlightExtension(activeTheme)),
+          cmThemeCompartment.of(cmThemeExtension(activeTheme)),
+        ],
+      }),
+      parent: host,
+    });
+    const list = state.outputEditors.get(cellId) || [];
+    list.push(view);
+    state.outputEditors.set(cellId, list);
   }
 
   function mountEditor(host, cell) {
@@ -1113,6 +1179,14 @@
         },
         {
           key: "Mod-Enter",
+          run: () => {
+            const idx = currentIndex();
+            if (idx >= 0) runCell(idx, "stay");
+            return true;
+          },
+        },
+        {
+          key: "Ctrl-Enter",
           run: () => {
             const idx = currentIndex();
             if (idx >= 0) runCell(idx, "stay");
@@ -1360,6 +1434,7 @@
   // ---------------- Cell & Output Rendering ----------------
 
   function renderOutputsInto(container, cell) {
+    destroyOutputEditorsFor(cell.id);
     container.replaceChildren();
     const outputs = Array.isArray(cell.outputs) ? cell.outputs : [];
     if (!outputs.length) {
@@ -1390,16 +1465,26 @@
       } else if (out.output_type === "display_data") {
         const kind =
           out.metadata && out.metadata.c_shell && out.metadata.c_shell.kind;
-        const pre = document.createElement("pre");
-        pre.className = `out-block ${
-          kind === "warning"
-            ? "out-warning"
-            : kind === "note"
-              ? "out-note"
-              : "out-stdout"
-        }`;
-        pre.textContent = joinLines(out.data && out.data["text/plain"]);
-        container.appendChild(pre);
+        if (kind === "source") {
+          const source = joinLines(
+            (out.data && (out.data["text/x-csrc"] || out.data["text/plain"])) || "",
+          );
+          const host = document.createElement("div");
+          host.className = "out-source";
+          container.appendChild(host);
+          mountReadOnlyCodeView(host, cell.id, source);
+        } else {
+          const pre = document.createElement("pre");
+          pre.className = `out-block ${
+            kind === "warning"
+              ? "out-warning"
+              : kind === "note"
+                ? "out-note"
+                : "out-stdout"
+          }`;
+          pre.textContent = joinLines(out.data && out.data["text/plain"]);
+          container.appendChild(pre);
+        }
       } else if (out.output_type === "error") {
         const pre = document.createElement("pre");
         pre.className = "out-block out-error";
@@ -1433,6 +1518,7 @@
     if (!node || !cell) {
       return;
     }
+    const savedScrollTop = elScroll ? elScroll.scrollTop : 0;
     const prompt = node.querySelector(".cell-prompt");
     if (prompt && cell.cell_type === "code") {
       prompt.textContent = `In [${cell.execution_count ?? " "}]:`;
@@ -1444,17 +1530,46 @@
     }
     const outBox = node.querySelector(".cell-outputs");
     if (outBox) {
+      const prevHeight = outBox.offsetHeight;
+      if (prevHeight > 0 && Array.isArray(cell.outputs) && cell.outputs.length > 0) {
+        outBox.style.minHeight = `${prevHeight}px`;
+      }
       renderOutputsInto(outBox, cell);
+      if (elScroll) {
+        elScroll.scrollTop = savedScrollTop;
+      }
+      if (outBox.style.minHeight) {
+        requestAnimationFrame(() => {
+          outBox.style.minHeight = "";
+        });
+      }
     }
   }
 
-  function renderCells() {
+  let renderScrollSeq = 0;
+
+  function renderCells({ preserveScroll = true, revealIndex = null } = {}) {
+    const savedScrollTop = preserveScroll && elScroll ? elScroll.scrollTop : 0;
+    const prevHeight = preserveScroll ? elCells.offsetHeight : 0;
+    renderScrollSeq += 1;
+    const mySeq = renderScrollSeq;
+
+    if (prevHeight > 0) {
+      // Keep the scroll container's height stable across DOM replacement so
+      // the browser never clamps `#nb-scroll.scrollTop` back to 0.
+      elCells.style.minHeight = `${prevHeight}px`;
+    }
+
     destroyAllEditors();
     elCells.replaceChildren();
 
     if (!state.notebook) {
+      elCells.style.minHeight = "";
       elEmpty.hidden = false;
       elCells.hidden = true;
+      if (elScroll) {
+        elScroll.scrollTop = 0;
+      }
       return;
     }
     elEmpty.hidden = true;
@@ -1539,8 +1654,8 @@
         md.addEventListener("dblclick", () => {
           state.editingMarkdown.add(cell.id);
           state.selectedIndex = index;
-          renderCells();
-          focusCell(index);
+          renderCells({ revealIndex: index });
+          focusCell(index, { scrollIntoView: true });
         });
         card.appendChild(md);
       } else {
@@ -1559,6 +1674,27 @@
 
       elCells.appendChild(card);
     });
+
+    if (elScroll) {
+      elScroll.scrollTop = preserveScroll ? savedScrollTop : 0;
+    }
+    if (revealIndex !== null) {
+      ensureCellVisible(revealIndex);
+    }
+    if (prevHeight > 0) {
+      requestAnimationFrame(() => {
+        if (renderScrollSeq !== mySeq) {
+          return;
+        }
+        elCells.style.minHeight = "";
+        if (preserveScroll && elScroll) {
+          elScroll.scrollTop = savedScrollTop;
+        }
+        if (revealIndex !== null) {
+          ensureCellVisible(revealIndex);
+        }
+      });
+    }
   }
 
   // ---------------- Wiring & Init ----------------
@@ -1729,6 +1865,11 @@
       ];
       for (const view of state.editors.values()) {
         view.dispatch({ effects });
+      }
+      for (const views of state.outputEditors.values()) {
+        for (const view of views) {
+          view.dispatch({ effects });
+        }
       }
     },
     hasUnsavedChanges() {

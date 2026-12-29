@@ -837,6 +837,20 @@ fn web_notebook_supports_file_tree_execution_checkpoints_and_export() {
     assert_eq!(magic_status, 200, "{magic_body}");
     assert!(magic_body.contains("int\\n"), "{magic_body}");
 
+    let (src_status, _, src_body) = http_req(
+        "POST",
+        "api/kernel/execute",
+        Some(r#"{"id":"Untitled.ipynb","code":"%src"}"#),
+        Some(&origin),
+    );
+    assert_eq!(src_status, 200, "{src_body}");
+    assert!(
+        src_body.contains("\"kind\":\"source\"")
+            && src_body.contains("\"text/x-csrc\"")
+            && src_body.contains("int main(void)"),
+        "expected structured highlighted C source output:\n{src_body}"
+    );
+
     // 5. CodeMirror Tab completion endpoint returns session symbols and C keywords.
     let (comp_status, _, comp_body) = http_req(
         "POST",
